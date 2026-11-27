@@ -1,4 +1,4 @@
-name: Build APK
+name: Build bynBuild APK
 
 on:
   push:
@@ -35,14 +35,17 @@ jobs:
           flutter-version: "3.47.4"
           cache: true
 
+      - name: Check Dart delimiter balance
+        run: python tools/dart_balance.py *.dart
+
       - name: Generate Android shell
         run: |
           cp pubspec.yaml /tmp/app_pubspec.yaml
           rm -rf lib
           mkdir -p lib
-          cp main.dart config.dart logo.dart github_service.dart lib/
+          cp *.dart lib/
           cp -r lib /tmp/app_lib
-          flutter create . --platforms=android --project-name app --org com.bynux
+          flutter create . --platforms=android --project-name app --org com.bynbuild
           rm -rf lib
           cp -r /tmp/app_lib lib
           cp /tmp/app_pubspec.yaml pubspec.yaml
@@ -71,7 +74,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: github-uploader-release-apk
+          name: bynBuild-release-apk
           path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 14

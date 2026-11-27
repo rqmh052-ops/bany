@@ -10,16 +10,33 @@ import 'config.dart';
 class UnauthorizedException implements Exception {
   const UnauthorizedException();
   @override
-  String toString() => 'انتهت صلاحية الجلسة (401)';
+  String toString() => 'انتهت صلاحية الجلسة، يرجى تسجيل الدخول مجدداً';
 }
 
 class GithubApiException implements Exception {
-  const GithubApiException(this.statusCode, this.message);
+  const GithubApiException(
+    this.statusCode,
+    this.userMessage, {
+    this.rawMessage = '',
+    this.retryAfterSeconds,
+  });
+
   final int statusCode;
-  final String message;
+  final String userMessage;
+  final String rawMessage;
+  final int? retryAfterSeconds;
+
+  bool get isTransient {
+    if (statusCode == 429 || statusCode >= 500) return true;
+    if (statusCode == 403) {
+      final low = rawMessage.toLowerCase();
+      return low.contains('rate limit') || low.contains('secondary rate');
+    }
+    return false;
+  }
 
   @override
-  String toString() => 'خطأ GitHub ($statusCode): $message';
+  String toString() => userMessage;
 }
 
 // ───────── النماذج ─────────
@@ -28,15 +45,17 @@ class DeviceCodeInfo {
     required this.deviceCode,
     required this.userCode,
     required this.verificationUri,
-    required this.expiresIn,
     required this.interval,
+    required this.expiresAtMs,
   });
 
   final String deviceCode;
   final String userCode;
   final String verificationUri;
-  final int expiresIn;
   final int interval;
+  final int expiresAtMs;
+
+  bool get isExpired => DateTime.now().millisecondsSinceEpoch >= expiresAtMs;
 }
 
 enum DevicePollStatus { authorized, pending, slowDown, expired, denied, error }
@@ -74,6 +93,8 @@ class GithubRepo {
     required this.fullName,
     required this.isPrivate,
     required this.defaultBranch,
+    this.topics = const <String>[],
+    this.updatedAt,
   });
 
   final String owner;
@@ -81,6 +102,43 @@ class GithubRepo {
   final String fullName;
   final bool isPrivate;
   final String defaultBranch;
+  final List<String> topics;
+  final DateTime? updatedAt;
+}
+
+enum ProjectsFilterMode { all, appOnly }
+
+/// طبقة تصفية المشاريع المفصولة لتسهيل استبدالها مستقبلاً بقاعدة بيانات محلية.
+class ProjectsFilter {
+  const ProjectsFilter();
+
+  bool isAppProject(GithubRepo repo) {
+    if (repo.name.toLowerCase().startsWith(kRepoPrefix.toLowerCase())) {
+      return true;
+    }
+    for (final t in repo.topics) {
+      if (t.toLowerCase() == kAppTopic) return true;
+    }
+    return false;
+  }
+
+  List<GithubRepo> apply(
+    List<GithubRepo> repos, {
+    required ProjectsFilterMode mode,
+    String query = '',
+  }) {
+    final q = query.trim().toLowerCase();
+    return repos.where((r) {
+      if (mode == ProjectsFilterMode.appOnly && !isAppProject(r)) {
+        return false;
+      }
+      if (q.isNotEmpty) {
+        final shown = displayName(r.name).toLowerCase();
+        if (!shown.contains(q)) return false;
+      }
+      return true;
+    }).toList();
+  }
 }
 
 class ExtractedFile {
@@ -109,22 +167,67 @@ class ExtractedZip {
 
 class UploadResult {
   const UploadResult({
-    required this.owner,
     required this.repo,
-    required this.branch,
     required this.commitSha,
     required this.uploadedCount,
     required this.skippedLarge,
     required this.hasUploadedWorkflow,
   });
 
-  final String owner;
-  final String repo;
-  final String branch;
+  final GithubRepo repo;
   final String commitSha;
   final int uploadedCount;
   final List<String> skippedLarge;
   final bool hasUploadedWorkflow;
+}
+
+/// مرجع لـ blob موجود لإعادة التسمية داخل commitChanges بدون إعادة رفع المحتوى.
+class ExistingBlobRef {
+  const ExistingBlobRef(this.sha);
+  final String sha;
+}
+
+class RepoTreeEntry {
+  const RepoTreeEntry({
+    required this.path,
+    required this.type,
+    required this.sha,
+    required this.size,
+  });
+
+  final String path;
+  final String type; // 'blob' أو 'tree'
+  final String sha;
+  final int size;
+
+  bool get isDir => type == 'tree';
+  bool get isFile => type == 'blob';
+}
+
+class RepoTreeResult {
+  const RepoTreeResult({
+    required this.entries,
+    required this.truncated,
+    required this.sha,
+  });
+
+  final List<RepoTreeEntry> entries;
+  final bool truncated;
+  final String sha;
+}
+
+class WorkflowInfo {
+  const WorkflowInfo({
+    required this.id,
+    required this.name,
+    required this.path,
+    required this.state,
+  });
+
+  final int id;
+  final String name;
+  final String path;
+  final String state;
 }
 
 class WorkflowRunInfo {
@@ -134,32 +237,100 @@ class WorkflowRunInfo {
     required this.conclusion,
     required this.htmlUrl,
     required this.name,
+    required this.headSha,
+    required this.event,
+    this.createdAt,
   });
 
   final int id;
-  final String status;
-  final String? conclusion;
+  final String status; // queued, in_progress, completed, waiting, ...
+  final String? conclusion; // success, failure, cancelled, timed_out, ...
   final String htmlUrl;
   final String name;
+  final String headSha;
+  final String event;
+  final DateTime? createdAt;
 
   bool get isCompleted => status == 'completed';
   bool get isSuccess => isCompleted && conclusion == 'success';
-  bool get isFailed => isCompleted && conclusion != 'success';
+  bool get isCancelled => isCompleted && conclusion == 'cancelled';
+  bool get isFailed => isCompleted && !isSuccess && !isCancelled;
+  bool get isActive => !isCompleted;
 }
 
-class FailedJobInfo {
-  const FailedJobInfo({
+class JobStepInfo {
+  const JobStepInfo({
+    required this.name,
+    required this.status,
+    required this.conclusion,
+    required this.number,
+  });
+
+  final String name;
+  final String status;
+  final String? conclusion;
+  final int number;
+}
+
+class WorkflowJobInfo {
+  const WorkflowJobInfo({
+    required this.id,
+    required this.name,
+    required this.status,
+    required this.conclusion,
+    required this.steps,
+  });
+
+  final int id;
+  final String name;
+  final String status;
+  final String? conclusion;
+  final List<JobStepInfo> steps;
+}
+
+class FailedLogSummary {
+  const FailedLogSummary({
     required this.stepName,
-    required this.last40Lines,
+    required this.filteredError,
+    required this.fullLog,
   });
 
   final String stepName;
-  final String last40Lines;
+  final String filteredError;
+  final String fullLog;
 }
 
-// ───────── الجسر الأصلي مع أندرويد (Keystore + اللغة + فك ZIP) ─────────
+class ArtifactInfo {
+  const ArtifactInfo({
+    required this.id,
+    required this.name,
+    required this.sizeInBytes,
+    required this.expired,
+    this.createdAt,
+  });
+
+  final int id;
+  final String name;
+  final int sizeInBytes;
+  final bool expired;
+  final DateTime? createdAt;
+}
+
+class SavedApkResult {
+  const SavedApkResult({
+    required this.uri,
+    required this.fileName,
+    required this.displayPath,
+  });
+
+  final String uri;
+  final String fileName;
+  final String displayPath;
+}
+
+// ───────── الجسر الأصلي مع أندرويد ─────────
 class NativeBridge {
-  static const MethodChannel _ch = MethodChannel('github_uploader/native');
+  static const MethodChannel _ch = MethodChannel('bynbuild/native');
 
   static Future<void> saveToken(String token) async {
     await _ch.invokeMethod<bool>('saveToken', <String, dynamic>{'token': token});
@@ -192,6 +363,66 @@ class NativeBridge {
     } catch (_) {}
   }
 
+  static Future<ProjectsFilterMode> getProjectsFilter() async {
+    try {
+      final v = await _ch.invokeMethod<String>('getProjectsFilter');
+      return v == 'app_only'
+          ? ProjectsFilterMode.appOnly
+          : ProjectsFilterMode.all;
+    } catch (_) {
+      return ProjectsFilterMode.all;
+    }
+  }
+
+  static Future<void> saveProjectsFilter(ProjectsFilterMode mode) async {
+    try {
+      await _ch.invokeMethod<bool>(
+        'saveProjectsFilter',
+        <String, dynamic>{
+          'mode': mode == ProjectsFilterMode.appOnly ? 'app_only' : 'all',
+        },
+      );
+    } catch (_) {}
+  }
+
+  static Future<void> saveDeviceFlow(DeviceCodeInfo info) async {
+    await _ch.invokeMethod<bool>('saveDeviceFlow', <String, dynamic>{
+      'deviceCode': info.deviceCode,
+      'userCode': info.userCode,
+      'verificationUri': info.verificationUri,
+      'interval': info.interval,
+      'expiresAtMs': info.expiresAtMs,
+    });
+  }
+
+  static Future<DeviceCodeInfo?> getDeviceFlow() async {
+    try {
+      final raw = await _ch.invokeMapMethod<String, dynamic>('getDeviceFlow');
+      if (raw == null) return null;
+      final dc = raw['deviceCode']?.toString() ?? '';
+      final uc = raw['userCode']?.toString() ?? '';
+      final uri = raw['verificationUri']?.toString() ?? 'https://github.com/login/device';
+      final interval = (raw['interval'] as num?)?.toInt() ?? 5;
+      final expiresAtMs = (raw['expiresAtMs'] as num?)?.toInt() ?? 0;
+      if (dc.isEmpty || uc.isEmpty || expiresAtMs <= 0) return null;
+      return DeviceCodeInfo(
+        deviceCode: dc,
+        userCode: uc,
+        verificationUri: uri,
+        interval: interval < 5 ? 5 : interval,
+        expiresAtMs: expiresAtMs,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> clearDeviceFlow() async {
+    try {
+      await _ch.invokeMethod<bool>('clearDeviceFlow');
+    } catch (_) {}
+  }
+
   static Future<ExtractedZip> extractZip(String zipPath) async {
     final raw = await _ch.invokeMapMethod<String, dynamic>(
       'extractZip',
@@ -216,6 +447,36 @@ class NativeBridge {
     final skipped = rawSkipped.map((e) => e.toString()).toList();
     return ExtractedZip(outDir: outDir, files: files, skippedLarge: skipped);
   }
+
+  static Future<SavedApkResult> extractAndSaveApk(
+    String zipPath,
+    String baseName,
+  ) async {
+    final raw = await _ch.invokeMapMethod<String, dynamic>(
+      'extractAndSaveApk',
+      <String, dynamic>{'zipPath': zipPath, 'baseName': baseName},
+    );
+    if (raw == null) {
+      throw Exception('تعذر استخراج ملف APK من الحزمة');
+    }
+    return SavedApkResult(
+      uri: raw['uri']?.toString() ?? '',
+      fileName: raw['fileName']?.toString() ?? 'app.apk',
+      displayPath: raw['displayPath']?.toString() ?? '',
+    );
+  }
+
+  static Future<bool> shareApk(String uri) async {
+    try {
+      final ok = await _ch.invokeMethod<bool>(
+        'shareApk',
+        <String, dynamic>{'uri': uri},
+      );
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
 }
 
 // ───────── خدمة GitHub API ─────────
@@ -224,8 +485,9 @@ class GithubService {
   static final GithubService instance = GithubService._();
 
   static const String _apiBase = 'https://api.github.com';
-  static const String _userAgent = 'GitHub-Source-Uploader';
+  static const String _userAgent = 'bynBuild-Android';
   static const int _blobConcurrency = 4;
+  static const int kMaxUploadFileBytes = 100 * 1024 * 1024;
 
   final HttpClient _http = HttpClient()
     ..connectionTimeout = const Duration(seconds: 30);
@@ -237,28 +499,49 @@ class GithubService {
     Object? jsonBody,
     bool followRedirects = true,
   }) async {
-    final req = await _http.openUrl(method, uri);
-    req.followRedirects = followRedirects;
-    req.headers.set(HttpHeaders.userAgentHeader, _userAgent);
-    if (headers != null) {
-      headers.forEach((k, v) => req.headers.set(k, v));
+    try {
+      final req = await _http.openUrl(method, uri);
+      req.followRedirects = followRedirects;
+      req.headers.set(HttpHeaders.userAgentHeader, _userAgent);
+      if (headers != null) {
+        headers.forEach((k, v) => req.headers.set(k, v));
+      }
+      if (jsonBody != null) {
+        final bytes = utf8.encode(jsonEncode(jsonBody));
+        req.headers
+            .set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
+        req.contentLength = bytes.length;
+        req.add(bytes);
+      }
+      final res = await req.close();
+      final rawBytes = await res.fold<List<int>>(
+        <int>[],
+        (acc, chunk) => acc..addAll(chunk),
+      );
+      final text = utf8.decode(rawBytes, allowMalformed: true);
+      return (status: res.statusCode, body: text, headers: res.headers);
+    } on SocketException {
+      throw const GithubApiException(
+        0,
+        'تعذر الاتصال بالإنترنت، تحقق من الشبكة وحاول مجدداً',
+        rawMessage: 'socket',
+      );
+    } on TimeoutException {
+      throw const GithubApiException(
+        0,
+        'انتهت مهلة الاتصال بخادم GitHub، حاول مجدداً',
+        rawMessage: 'timeout',
+      );
+    } on HandshakeException {
+      throw const GithubApiException(
+        0,
+        'فشل الاتصال الآمن مع GitHub، تحقق من التاريخ والوقت أو الشبكة',
+        rawMessage: 'tls',
+      );
     }
-    if (jsonBody != null) {
-      final bytes = utf8.encode(jsonEncode(jsonBody));
-      req.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
-      req.contentLength = bytes.length;
-      req.add(bytes);
-    }
-    final res = await req.close();
-    final rawBytes = await res.fold<List<int>>(
-      <int>[],
-      (acc, chunk) => acc..addAll(chunk),
-    );
-    final text = utf8.decode(rawBytes, allowMalformed: true);
-    return (status: res.statusCode, body: text, headers: res.headers);
   }
 
-  String _extractGithubError(String body, int status) {
+  String _extractRawMessage(String body, int status) {
     try {
       final decoded = jsonDecode(body);
       if (decoded is Map) {
@@ -267,19 +550,63 @@ class GithubService {
         if (errors is List && errors.isNotEmpty) {
           final extra = errors
               .map((e) => e is Map
-                  ? (e['message']?.toString() ?? e['code']?.toString() ?? e.toString())
+                  ? (e['message']?.toString() ?? e['code']?.toString() ?? '')
                   : e.toString())
               .where((s) => s.isNotEmpty)
               .join(' | ');
-          if (extra.isNotEmpty) {
-            return msg.isEmpty ? extra : '$msg ($extra)';
-          }
+          if (extra.isNotEmpty) return msg.isEmpty ? extra : '$msg ($extra)';
         }
         if (msg.isNotEmpty) return msg;
       }
     } catch (_) {}
     final trimmed = body.trim();
     return trimmed.isEmpty ? 'HTTP $status' : trimmed;
+  }
+
+  String _friendlyError(int status, String raw) {
+    final low = raw.toLowerCase();
+    if (status == 422) {
+      if (low.contains('name already exists')) {
+        return 'هذا الاسم مستخدم، اختر اسماً آخر';
+      }
+      if (low.contains('workflow_dispatch') || low.contains('does not have')) {
+        return 'ملف البناء في هذا المشروع لا يدعم التشغيل اليدوي';
+      }
+      if (low.contains('not a fast forward') || low.contains('update is not a fast forward')) {
+        return 'تغيّر محتوى المشروع أثناء الحفظ، أعد المحاولة';
+      }
+      return 'تعذر تنفيذ الطلب بسبب بيانات غير صالحة';
+    }
+    if (status == 403) {
+      if (low.contains('rate limit') || low.contains('secondary rate')) {
+        return 'تم تجاوز حد طلبات GitHub مؤقتاً، انتظر قليلاً ثم أعد المحاولة';
+      }
+      return 'لا تملك صلاحية كافية لتنفيذ هذا الإجراء';
+    }
+    if (status == 404) {
+      return 'العنصر المطلوب غير موجود على GitHub';
+    }
+    if (status == 409) {
+      if (low.contains('empty')) {
+        return 'المستودع فارغ حالياً ولا يحتوي على فرع نشط';
+      }
+      return 'حدث تعارض في تحديث المشروع، أعد المحاولة';
+    }
+    if (status == 429) {
+      return 'طلبات كثيرة في وقت قصير، انتظر قليلاً ثم أعد المحاولة';
+    }
+    if (status >= 500) {
+      return 'خادم GitHub يواجه عطلاً مؤقتاً، حاول بعد قليل';
+    }
+    return 'تعذر إكمال العملية على GitHub (رمز $status)';
+  }
+
+  int? _parseRetryAfter(HttpHeaders headers) {
+    final v = headers.value('retry-after');
+    if (v == null) return null;
+    final sec = int.tryParse(v.trim());
+    if (sec != null && sec > 0) return sec.clamp(1, 30);
+    return null;
   }
 
   Future<dynamic> _apiJson({
@@ -302,17 +629,40 @@ class GithubService {
       throw const UnauthorizedException();
     }
     if (res.status < 200 || res.status >= 300) {
-      throw GithubApiException(res.status, _extractGithubError(res.body, res.status));
+      final raw = _extractRawMessage(res.body, res.status);
+      throw GithubApiException(
+        res.status,
+        _friendlyError(res.status, raw),
+        rawMessage: raw,
+        retryAfterSeconds: _parseRetryAfter(res.headers),
+      );
     }
     if (res.body.trim().isEmpty) return null;
     return jsonDecode(res.body);
   }
 
+  Future<T> _withRetry<T>(Future<T> Function() action) async {
+    const delays = <int>[1, 2, 4];
+    for (var attempt = 0; ; attempt++) {
+      try {
+        return await action();
+      } on GithubApiException catch (e) {
+        final retryable = e.isTransient || e.statusCode == 0;
+        if (!retryable || attempt >= delays.length) rethrow;
+        final waitSec = e.retryAfterSeconds ?? delays[attempt];
+        await Future<void>.delayed(Duration(seconds: waitSec));
+      }
+    }
+  }
+
+  String _encodeBranch(String branch) =>
+      branch.split('/').map(Uri.encodeComponent).join('/');
+
   // ── Device Flow ──
   Future<DeviceCodeInfo> requestDeviceCode() async {
     final clientId = kGithubClientId.trim();
     if (clientId.isEmpty || clientId == 'PUT_YOUR_GITHUB_CLIENT_ID_HERE') {
-      throw Exception('يرجى وضع قيمة CLIENT_ID في ملف config.dart أولاً');
+      throw Exception('يرجى إعداد معرّف التطبيق في ملف الإعدادات أولاً');
     }
     final res = await _send(
       method: 'POST',
@@ -324,19 +674,28 @@ class GithubService {
       },
     );
     if (res.status < 200 || res.status >= 300) {
-      throw GithubApiException(res.status, _extractGithubError(res.body, res.status));
+      final raw = _extractRawMessage(res.body, res.status);
+      throw GithubApiException(res.status, _friendlyError(res.status, raw),
+          rawMessage: raw);
     }
     final data = jsonDecode(res.body) as Map<String, dynamic>;
     if (data['error'] != null) {
-      final desc = data['error_description']?.toString() ?? data['error'].toString();
-      throw GithubApiException(res.status, desc);
+      throw const GithubApiException(
+        400,
+        'تعذر بدء تسجيل الدخول عبر GitHub، تحقق من إعدادات التطبيق',
+      );
     }
+    final expiresIn = (data['expires_in'] as num?)?.toInt() ?? 900;
+    final interval = (data['interval'] as num?)?.toInt() ?? 5;
+    final expiresAtMs =
+        DateTime.now().millisecondsSinceEpoch + (expiresIn * 1000);
     return DeviceCodeInfo(
       deviceCode: data['device_code']?.toString() ?? '',
       userCode: data['user_code']?.toString() ?? '',
-      verificationUri: data['verification_uri']?.toString() ?? 'https://github.com/login/device',
-      expiresIn: (data['expires_in'] as num?)?.toInt() ?? 900,
-      interval: (data['interval'] as num?)?.toInt() ?? 5,
+      verificationUri:
+          data['verification_uri']?.toString() ?? 'https://github.com/login/device',
+      interval: interval < 5 ? 5 : interval,
+      expiresAtMs: expiresAtMs,
     );
   }
 
@@ -352,9 +711,10 @@ class GithubService {
       },
     );
     if (res.status < 200 || res.status >= 300) {
+      final raw = _extractRawMessage(res.body, res.status);
       return DevicePollResult(
         status: DevicePollStatus.error,
-        errorMessage: _extractGithubError(res.body, res.status),
+        errorMessage: _friendlyError(res.status, raw),
       );
     }
     final data = jsonDecode(res.body) as Map<String, dynamic>;
@@ -377,7 +737,7 @@ class GithubService {
       case 'expired_token':
         return const DevicePollResult(
           status: DevicePollStatus.expired,
-          errorMessage: 'انتهت صلاحية رمز التحقق، أعد المحاولة',
+          errorMessage: 'انتهت صلاحية الرمز، اضغط «تجديد الكود» للمتابعة',
         );
       case 'access_denied':
         return const DevicePollResult(
@@ -385,17 +745,17 @@ class GithubService {
           errorMessage: 'تم رفض صلاحية الدخول من GitHub',
         );
       default:
-        final desc = data['error_description']?.toString() ?? err;
-        return DevicePollResult(
+        return const DevicePollResult(
           status: DevicePollStatus.error,
-          errorMessage: desc.isEmpty ? 'خطأ غير معروف أثناء تسجيل الدخول' : desc,
+          errorMessage: 'تعذر إكمال تسجيل الدخول، حاول مجدداً',
         );
     }
   }
 
-  // ── المستخدم والمستودعات ──
+  // ── المستخدم والمشاريع ──
   Future<GithubUser> getCurrentUser(String token) async {
-    final data = await _apiJson(token: token, method: 'GET', path: '/user') as Map<String, dynamic>;
+    final data = await _apiJson(token: token, method: 'GET', path: '/user')
+        as Map<String, dynamic>;
     return GithubUser(
       login: data['login']?.toString() ?? '',
       name: data['name']?.toString() ?? '',
@@ -403,51 +763,210 @@ class GithubService {
     );
   }
 
-  Future<List<GithubRepo>> listUserRepos(String token) async {
-    final data = await _apiJson(
-      token: token,
-      method: 'GET',
-      path: '/user/repos?per_page=100&sort=updated',
-    ) as List<dynamic>;
+  GithubRepo _parseRepo(Map<String, dynamic> item) {
+    final ownerMap = item['owner'] as Map<String, dynamic>?;
+    final rawTopics = (item['topics'] as List<dynamic>?) ?? const <dynamic>[];
+    final updatedStr = item['updated_at']?.toString() ?? item['pushed_at']?.toString();
+    return GithubRepo(
+      owner: ownerMap?['login']?.toString() ?? '',
+      name: item['name']?.toString() ?? '',
+      fullName: item['full_name']?.toString() ?? '',
+      isPrivate: item['private'] == true,
+      defaultBranch: item['default_branch']?.toString() ?? 'main',
+      topics: rawTopics.map((e) => e.toString()).toList(),
+      updatedAt: updatedStr != null ? DateTime.tryParse(updatedStr) : null,
+    );
+  }
+
+  /// جلب كل مستودعات الحساب عبر الترقيم (pagination) مرتبة حسب آخر تحديث.
+  Future<List<GithubRepo>> listAllUserRepos(String token) async {
     final out = <GithubRepo>[];
-    for (final item in data) {
-      if (item is Map<String, dynamic>) {
-        final ownerMap = item['owner'] as Map<String, dynamic>?;
-        out.add(GithubRepo(
-          owner: ownerMap?['login']?.toString() ?? '',
-          name: item['name']?.toString() ?? '',
-          fullName: item['full_name']?.toString() ?? '',
-          isPrivate: item['private'] == true,
-          defaultBranch: item['default_branch']?.toString() ?? 'main',
-        ));
+    var page = 1;
+    while (true) {
+      final data = await _apiJson(
+        token: token,
+        method: 'GET',
+        path: '/user/repos?per_page=100&sort=updated&direction=desc&page=$page',
+      ) as List<dynamic>;
+      for (final item in data) {
+        if (item is Map<String, dynamic>) {
+          out.add(_parseRepo(item));
+        }
       }
+      if (data.length < 100) break;
+      page++;
     }
     return out;
   }
 
-  Future<GithubRepo> createRepo(
+  /// إنشاء مستودع جديد بالبادئة المخفية وإضافة الوسم bynbuild-app (تجاهل فشل الوسم بصمت).
+  Future<GithubRepo> createProjectRepo(
     String token, {
-    required String name,
+    required String projectName,
     required bool isPrivate,
   }) async {
+    final actualName = toRepoName(projectName);
     final data = await _apiJson(
       token: token,
       method: 'POST',
       path: '/user/repos',
       body: <String, dynamic>{
-        'name': name,
+        'name': actualName,
         'private': isPrivate,
         'auto_init': true,
       },
     ) as Map<String, dynamic>;
-    final ownerMap = data['owner'] as Map<String, dynamic>?;
-    return GithubRepo(
-      owner: ownerMap?['login']?.toString() ?? '',
-      name: data['name']?.toString() ?? name,
-      fullName: data['full_name']?.toString() ?? name,
-      isPrivate: data['private'] == true,
-      defaultBranch: data['default_branch']?.toString() ?? 'main',
-    );
+    final repo = _parseRepo(data);
+    try {
+      await _apiJson(
+        token: token,
+        method: 'PUT',
+        path: '/repos/${repo.owner}/${repo.name}/topics',
+        body: <String, dynamic>{
+          'names': <String>[kAppTopic],
+        },
+      );
+    } catch (_) {
+      // فشل إضافة الوسم لا يُفشل الرفع
+    }
+    return repo;
+  }
+
+  Future<String> _createBlob(
+    String token,
+    String owner,
+    String repo,
+    List<int> bytes,
+  ) async {
+    final b64 = base64Encode(bytes);
+    final blob = await _withRetry(() async {
+      return await _apiJson(
+        token: token,
+        method: 'POST',
+        path: '/repos/$owner/$repo/git/blobs',
+        body: <String, dynamic>{
+          'content': b64,
+          'encoding': 'base64',
+        },
+      ) as Map<String, dynamic>;
+    });
+    return blob['sha'].toString();
+  }
+
+  /// طبقة الكتابة الموحدة: أي قيمة List<int> تُرفع كـ blob جديد، ExistingBlobRef يُعاد استخدام sha الخاص به،
+  /// و null يحذف المسار (sha: null). تعيد المحاولة مرة واحدة تلقائياً عند تعارض رأس الفرع (409/422).
+  Future<String> commitChanges({
+    required String token,
+    required String owner,
+    required String repo,
+    required String branch,
+    required String message,
+    required Map<String, Object?> changes,
+  }) async {
+    if (changes.isEmpty) {
+      throw Exception('لا توجد تعديلات لحفظها');
+    }
+
+    // نرفع الـ blobs الجديدة مرة واحدة قبل محاولات تحديث الفرع
+    final resolvedEntries = <Map<String, dynamic>>[];
+    final entriesList = changes.entries.toList();
+    for (final entry in entriesList) {
+      final val = entry.value;
+      if (val == null) {
+        resolvedEntries.add(<String, dynamic>{
+          'path': entry.key,
+          'mode': '100644',
+          'type': 'blob',
+          'sha': null,
+        });
+      } else if (val is ExistingBlobRef) {
+        resolvedEntries.add(<String, dynamic>{
+          'path': entry.key,
+          'mode': '100644',
+          'type': 'blob',
+          'sha': val.sha,
+        });
+      } else if (val is List<int>) {
+        final sha = await _createBlob(token, owner, repo, val);
+        resolvedEntries.add(<String, dynamic>{
+          'path': entry.key,
+          'mode': '100644',
+          'type': 'blob',
+          'sha': sha,
+        });
+      } else {
+        throw ArgumentError('نوع تعديل غير مدعوم للمسار ${entry.key}');
+      }
+    }
+
+    final encodedBranch = _encodeBranch(branch);
+    for (var conflictTry = 0; conflictTry < 2; conflictTry++) {
+      final refData = await _withRetry(() async {
+        return await _apiJson(
+          token: token,
+          method: 'GET',
+          path: '/repos/$owner/$repo/git/ref/heads/$encodedBranch',
+        ) as Map<String, dynamic>;
+      });
+      final headSha = (refData['object'] as Map<String, dynamic>)['sha'].toString();
+
+      final commitData = await _withRetry(() async {
+        return await _apiJson(
+          token: token,
+          method: 'GET',
+          path: '/repos/$owner/$repo/git/commits/$headSha',
+        ) as Map<String, dynamic>;
+      });
+      final baseTreeSha = (commitData['tree'] as Map<String, dynamic>)['sha'].toString();
+
+      final treeData = await _withRetry(() async {
+        return await _apiJson(
+          token: token,
+          method: 'POST',
+          path: '/repos/$owner/$repo/git/trees',
+          body: <String, dynamic>{
+            'base_tree': baseTreeSha,
+            'tree': resolvedEntries,
+          },
+        ) as Map<String, dynamic>;
+      });
+      final newTreeSha = treeData['sha'].toString();
+
+      final newCommit = await _withRetry(() async {
+        return await _apiJson(
+          token: token,
+          method: 'POST',
+          path: '/repos/$owner/$repo/git/commits',
+          body: <String, dynamic>{
+            'message': message,
+            'tree': newTreeSha,
+            'parents': <String>[headSha],
+          },
+        ) as Map<String, dynamic>;
+      });
+      final newCommitSha = newCommit['sha'].toString();
+
+      try {
+        await _withRetry(() async {
+          await _apiJson(
+            token: token,
+            method: 'PATCH',
+            path: '/repos/$owner/$repo/git/refs/heads/$encodedBranch',
+            body: <String, dynamic>{
+              'sha': newCommitSha,
+              'force': false,
+            },
+          );
+        });
+        return newCommitSha;
+      } on GithubApiException catch (e) {
+        if ((e.statusCode == 409 || e.statusCode == 422) && conflictTry == 0) {
+          continue;
+        }
+        rethrow;
+      }
+    }
+    throw const GithubApiException(409, 'حدث تعارض في تحديث المشروع، أعد المحاولة');
   }
 
   bool _isWorkflowPath(String path) {
@@ -456,12 +975,12 @@ class GithubService {
         (low.endsWith('.yml') || low.endsWith('.yaml'));
   }
 
-  // ── رفع ZIP في commit واحد عبر Git Data API ──
+  /// رفع ZIP في commit واحد: يدعم إنشاء مشروع جديد (من الشاشة الرئيسية) أو الرفع فوق مشروع موجود (من شاشة المشروع).
   Future<UploadResult> uploadZip({
     required String token,
     required String zipPath,
-    GithubRepo? existingRepo,
-    String? newRepoName,
+    GithubRepo? targetExistingRepo,
+    String? newProjectName,
     bool isPrivate = true,
     required void Function(double progress, String label) onProgress,
   }) async {
@@ -479,50 +998,60 @@ class GithubService {
           extracted.files.any((f) => _isWorkflowPath(f.path));
 
       late GithubRepo targetRepo;
-      final isNew = existingRepo == null;
+      final isNew = targetExistingRepo == null;
       if (isNew) {
-        onProgress(0.10, 'جارٍ إنشاء الريبو على GitHub...');
-        targetRepo = await createRepo(
+        onProgress(0.10, 'جارٍ إنشاء المشروع على GitHub...');
+        targetRepo = await createProjectRepo(
           token,
-          name: newRepoName!.trim(),
+          projectName: newProjectName!.trim(),
           isPrivate: isPrivate,
         );
       } else {
-        targetRepo = existingRepo;
+        targetRepo = targetExistingRepo;
       }
 
       final owner = targetRepo.owner;
       final repo = targetRepo.name;
-      final branch = targetRepo.defaultBranch.isEmpty ? 'main' : targetRepo.defaultBranch;
+      final branch =
+          targetRepo.defaultBranch.isEmpty ? 'main' : targetRepo.defaultBranch;
+      final encodedBranch = _encodeBranch(branch);
 
       onProgress(0.14, 'جارٍ قراءة الفرع الافتراضي ($branch)...');
       Map<String, dynamic>? refData;
       for (var attempt = 0; attempt < (isNew ? 6 : 1); attempt++) {
         try {
-          refData = await _apiJson(
-            token: token,
-            method: 'GET',
-            path: '/repos/$owner/$repo/git/ref/heads/${Uri.encodeComponent(branch)}',
-          ) as Map<String, dynamic>;
+          refData = await _withRetry(() async {
+            return await _apiJson(
+              token: token,
+              method: 'GET',
+              path: '/repos/$owner/$repo/git/ref/heads/$encodedBranch',
+            ) as Map<String, dynamic>;
+          });
           break;
         } on GithubApiException catch (e) {
-          if (isNew && (e.statusCode == 404 || e.statusCode == 409) && attempt < 5) {
+          if (isNew &&
+              (e.statusCode == 404 || e.statusCode == 409) &&
+              attempt < 5) {
             await Future<void>.delayed(const Duration(milliseconds: 1500));
             continue;
           }
           rethrow;
         }
       }
-      final headCommitSha = (refData!['object'] as Map<String, dynamic>)['sha'].toString();
+      final headCommitSha =
+          (refData!['object'] as Map<String, dynamic>)['sha'].toString();
 
-      final commitData = await _apiJson(
-        token: token,
-        method: 'GET',
-        path: '/repos/$owner/$repo/git/commits/$headCommitSha',
-      ) as Map<String, dynamic>;
-      final baseTreeSha = (commitData['tree'] as Map<String, dynamic>)['sha'].toString();
+      final commitData = await _withRetry(() async {
+        return await _apiJson(
+          token: token,
+          method: 'GET',
+          path: '/repos/$owner/$repo/git/commits/$headCommitSha',
+        ) as Map<String, dynamic>;
+      });
+      final baseTreeSha =
+          (commitData['tree'] as Map<String, dynamic>)['sha'].toString();
 
-      // رفع كل ملف كـ blob بتوازي محدود (4)
+      // رفع كل ملف كـ blob بتوازي محدود (4) مع retry تلقائي
       final total = extracted.files.length;
       final treeItems = List<Map<String, dynamic>?>.filled(total, null);
       var nextIndex = 0;
@@ -538,21 +1067,12 @@ class GithubService {
           final file = extracted.files[idx];
           try {
             final bytes = await File(file.absPath).readAsBytes();
-            final b64 = base64Encode(bytes);
-            final blob = await _apiJson(
-              token: token,
-              method: 'POST',
-              path: '/repos/$owner/$repo/git/blobs',
-              body: <String, dynamic>{
-                'content': b64,
-                'encoding': 'base64',
-              },
-            ) as Map<String, dynamic>;
+            final blobSha = await _createBlob(token, owner, repo, bytes);
             treeItems[idx] = <String, dynamic>{
               'path': file.path,
               'mode': '100644',
               'type': 'blob',
-              'sha': blob['sha'].toString(),
+              'sha': blobSha,
             };
             completed++;
             final p = 0.16 + 0.70 * (completed / total);
@@ -566,52 +1086,58 @@ class GithubService {
       }
 
       final workerCount = total < _blobConcurrency ? total : _blobConcurrency;
-      await Future.wait(List<Future<void>>.generate(workerCount, (_) => worker()));
+      await Future.wait(
+        List<Future<void>>.generate(workerCount, (_) => worker()),
+      );
       if (firstError != null) {
         Error.throwWithStackTrace(firstError!, firstStack!);
       }
 
       onProgress(0.90, 'جارٍ إنشاء شجرة الملفات...');
-      final treeData = await _apiJson(
-        token: token,
-        method: 'POST',
-        path: '/repos/$owner/$repo/git/trees',
-        body: <String, dynamic>{
-          'base_tree': baseTreeSha,
-          'tree': treeItems.whereType<Map<String, dynamic>>().toList(),
-        },
-      ) as Map<String, dynamic>;
+      final treeData = await _withRetry(() async {
+        return await _apiJson(
+          token: token,
+          method: 'POST',
+          path: '/repos/$owner/$repo/git/trees',
+          body: <String, dynamic>{
+            'base_tree': baseTreeSha,
+            'tree': treeItems.whereType<Map<String, dynamic>>().toList(),
+          },
+        ) as Map<String, dynamic>;
+      });
       final newTreeSha = treeData['sha'].toString();
 
       onProgress(0.95, 'جارٍ حفظ التعديلات...');
-      final newCommit = await _apiJson(
-        token: token,
-        method: 'POST',
-        path: '/repos/$owner/$repo/git/commits',
-        body: <String, dynamic>{
-          'message': 'رفع السورس عبر التطبيق',
-          'tree': newTreeSha,
-          'parents': <String>[headCommitSha],
-        },
-      ) as Map<String, dynamic>;
+      final newCommit = await _withRetry(() async {
+        return await _apiJson(
+          token: token,
+          method: 'POST',
+          path: '/repos/$owner/$repo/git/commits',
+          body: <String, dynamic>{
+            'message': 'bynBuild: رفع ملفات السورس',
+            'tree': newTreeSha,
+            'parents': <String>[headCommitSha],
+          },
+        ) as Map<String, dynamic>;
+      });
       final newCommitSha = newCommit['sha'].toString();
 
       onProgress(0.98, 'جارٍ تحديث الفرع ($branch)...');
-      await _apiJson(
-        token: token,
-        method: 'PATCH',
-        path: '/repos/$owner/$repo/git/refs/heads/${Uri.encodeComponent(branch)}',
-        body: <String, dynamic>{
-          'sha': newCommitSha,
-          'force': false,
-        },
-      );
+      await _withRetry(() async {
+        await _apiJson(
+          token: token,
+          method: 'PATCH',
+          path: '/repos/$owner/$repo/git/refs/heads/$encodedBranch',
+          body: <String, dynamic>{
+            'sha': newCommitSha,
+            'force': false,
+          },
+        );
+      });
 
       onProgress(1.0, 'تم الرفع بنجاح');
       return UploadResult(
-        owner: owner,
-        repo: repo,
-        branch: branch,
+        repo: targetRepo,
         commitSha: newCommitSha,
         uploadedCount: total,
         skippedLarge: extracted.skippedLarge,
@@ -629,23 +1155,121 @@ class GithubService {
     }
   }
 
-  // ── GitHub Actions ──
-  Future<bool> hasWorkflows(String token, String owner, String repo) async {
+  // ── تصفح الشجرة والمحرر ──
+  Future<RepoTreeResult> getRepoTree(
+    String token,
+    String owner,
+    String repo,
+    String branch,
+  ) async {
+    final encodedBranch = _encodeBranch(branch);
+    final data = await _apiJson(
+      token: token,
+      method: 'GET',
+      path: '/repos/$owner/$repo/git/trees/$encodedBranch?recursive=1',
+    ) as Map<String, dynamic>;
+    final rawTree = (data['tree'] as List<dynamic>?) ?? const <dynamic>[];
+    final entries = <RepoTreeEntry>[];
+    for (final item in rawTree) {
+      if (item is Map<String, dynamic>) {
+        final type = item['type']?.toString() ?? '';
+        if (type != 'blob' && type != 'tree') continue;
+        entries.add(RepoTreeEntry(
+          path: item['path']?.toString() ?? '',
+          type: type,
+          sha: item['sha']?.toString() ?? '',
+          size: (item['size'] as num?)?.toInt() ?? 0,
+        ));
+      }
+    }
+    return RepoTreeResult(
+      entries: entries,
+      truncated: data['truncated'] == true,
+      sha: data['sha']?.toString() ?? '',
+    );
+  }
+
+  Future<List<int>> getBlobBytes(
+    String token,
+    String owner,
+    String repo,
+    String sha,
+  ) async {
+    final data = await _apiJson(
+      token: token,
+      method: 'GET',
+      path: '/repos/$owner/$repo/git/blobs/$sha',
+    ) as Map<String, dynamic>;
+    final content = (data['content']?.toString() ?? '').replaceAll('\n', '').replaceAll('\r', '');
+    return base64Decode(content);
+  }
+
+  // ── GitHub Actions والبناء ──
+  Future<List<WorkflowInfo>> listWorkflows(
+    String token,
+    String owner,
+    String repo,
+  ) async {
     final data = await _apiJson(
       token: token,
       method: 'GET',
       path: '/repos/$owner/$repo/actions/workflows',
     ) as Map<String, dynamic>;
-    return ((data['total_count'] as num?)?.toInt() ?? 0) > 0;
+    final list = (data['workflows'] as List<dynamic>?) ?? const <dynamic>[];
+    final out = <WorkflowInfo>[];
+    for (final item in list) {
+      if (item is Map<String, dynamic>) {
+        out.add(WorkflowInfo(
+          id: (item['id'] as num).toInt(),
+          name: item['name']?.toString() ?? '',
+          path: item['path']?.toString() ?? '',
+          state: item['state']?.toString() ?? '',
+        ));
+      }
+    }
+    return out;
   }
 
-  WorkflowRunInfo _parseRun(Map<String, dynamic> m) => WorkflowRunInfo(
-        id: (m['id'] as num).toInt(),
-        status: m['status']?.toString() ?? '',
-        conclusion: m['conclusion']?.toString(),
-        htmlUrl: m['html_url']?.toString() ?? '',
-        name: m['name']?.toString() ?? '',
-      );
+  WorkflowRunInfo _parseRun(Map<String, dynamic> m) {
+    final createdStr = m['created_at']?.toString();
+    return WorkflowRunInfo(
+      id: (m['id'] as num).toInt(),
+      status: m['status']?.toString() ?? '',
+      conclusion: m['conclusion']?.toString(),
+      htmlUrl: m['html_url']?.toString() ?? '',
+      name: m['name']?.toString() ?? '',
+      headSha: m['head_sha']?.toString() ?? '',
+      event: m['event']?.toString() ?? '',
+      createdAt: createdStr != null ? DateTime.tryParse(createdStr) : null,
+    );
+  }
+
+  Future<List<WorkflowRunInfo>> listWorkflowRuns(
+    String token,
+    String owner,
+    String repo, {
+    String? branch,
+    String? headSha,
+    int perPage = 10,
+  }) async {
+    final params = <String>['per_page=$perPage'];
+    if (branch != null && branch.isNotEmpty) {
+      params.add('branch=${Uri.encodeQueryComponent(branch)}');
+    }
+    if (headSha != null && headSha.isNotEmpty) {
+      params.add('head_sha=${Uri.encodeQueryComponent(headSha)}');
+    }
+    final data = await _apiJson(
+      token: token,
+      method: 'GET',
+      path: '/repos/$owner/$repo/actions/runs?${params.join('&')}',
+    ) as Map<String, dynamic>;
+    final runs = (data['workflow_runs'] as List<dynamic>?) ?? const <dynamic>[];
+    return runs
+        .whereType<Map<String, dynamic>>()
+        .map(_parseRun)
+        .toList();
+  }
 
   Future<WorkflowRunInfo?> findRunForCommit(
     String token,
@@ -653,14 +1277,14 @@ class GithubService {
     String repo,
     String commitSha,
   ) async {
-    final data = await _apiJson(
-      token: token,
-      method: 'GET',
-      path: '/repos/$owner/$repo/actions/runs?head_sha=${Uri.encodeQueryComponent(commitSha)}',
-    ) as Map<String, dynamic>;
-    final runs = (data['workflow_runs'] as List<dynamic>?) ?? const <dynamic>[];
-    if (runs.isEmpty) return null;
-    return _parseRun(runs.first as Map<String, dynamic>);
+    final runs = await listWorkflowRuns(
+      token,
+      owner,
+      repo,
+      headSha: commitSha,
+      perPage: 5,
+    );
+    return runs.isEmpty ? null : runs.first;
   }
 
   Future<WorkflowRunInfo> getRun(
@@ -677,7 +1301,7 @@ class GithubService {
     return _parseRun(data);
   }
 
-  Future<FailedJobInfo> getFailedJobDetails(
+  Future<List<WorkflowJobInfo>> getRunJobs(
     String token,
     String owner,
     String repo,
@@ -688,45 +1312,118 @@ class GithubService {
       method: 'GET',
       path: '/repos/$owner/$repo/actions/runs/$runId/jobs',
     ) as Map<String, dynamic>;
-    final jobs = ((data['jobs'] as List<dynamic>?) ?? const <dynamic>[])
-        .whereType<Map<String, dynamic>>()
+    final rawJobs = (data['jobs'] as List<dynamic>?) ?? const <dynamic>[];
+    final out = <WorkflowJobInfo>[];
+    for (final item in rawJobs) {
+      if (item is Map<String, dynamic>) {
+        final rawSteps = (item['steps'] as List<dynamic>?) ?? const <dynamic>[];
+        final steps = <JobStepInfo>[];
+        for (final s in rawSteps) {
+          if (s is Map<String, dynamic>) {
+            steps.add(JobStepInfo(
+              name: s['name']?.toString() ?? '',
+              status: s['status']?.toString() ?? '',
+              conclusion: s['conclusion']?.toString(),
+              number: (s['number'] as num?)?.toInt() ?? 0,
+            ));
+          }
+        }
+        out.add(WorkflowJobInfo(
+          id: (item['id'] as num).toInt(),
+          name: item['name']?.toString() ?? '',
+          status: item['status']?.toString() ?? '',
+          conclusion: item['conclusion']?.toString(),
+          steps: steps,
+        ));
+      }
+    }
+    return out;
+  }
+
+  static final RegExp _errorSignalRe = RegExp(
+    r'(error:|error\b|failed|failure|exception|fatal:|exit code [1-9]|cannot find|undefined|unresolved|missing|syntaxerror|compilation failed|build failed|##\[error\])',
+    caseSensitive: false,
+  );
+
+  String _filterErrorLines(String fullLog) {
+    final rawLines = const LineSplitter().convert(fullLog);
+    // إزالة الطابع الزمني في بداية كل سطر لتسهيل القراءة
+    final lines = rawLines
+        .map((l) => l.replaceFirst(RegExp(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s?'), ''))
         .toList();
+    while (lines.isNotEmpty && lines.last.trim().isEmpty) {
+      lines.removeLast();
+    }
+    if (lines.isEmpty) return 'لا يوجد نص في سجل البناء.';
+
+    final keep = <int>{};
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      if (_errorSignalRe.hasMatch(line)) {
+        for (var j = i - 2; j <= i + 2; j++) {
+          if (j >= 0 && j < lines.length) keep.add(j);
+        }
+      }
+    }
+
+    if (keep.isEmpty) {
+      final tail = lines.length > 50 ? lines.sublist(lines.length - 50) : lines;
+      return tail.join('\n');
+    }
+
+    final sorted = keep.toList()..sort();
+    // نكتفي بآخر 80 سطراً مهماً حتى لا يتضخم المربع
+    final trimmedIdx =
+        sorted.length > 80 ? sorted.sublist(sorted.length - 80) : sorted;
+    final buf = StringBuffer();
+    int? prev;
+    for (final idx in trimmedIdx) {
+      if (prev != null && idx > prev + 1) {
+        buf.writeln('...');
+      }
+      buf.writeln(lines[idx]);
+      prev = idx;
+    }
+    return buf.toString().trimRight();
+  }
+
+  Future<FailedLogSummary> getFailedLogSummary(
+    String token,
+    String owner,
+    String repo,
+    int runId,
+  ) async {
+    final jobs = await getRunJobs(token, owner, repo, runId);
     if (jobs.isEmpty) {
-      return const FailedJobInfo(
+      return const FailedLogSummary(
         stepName: 'غير معروف',
-        last40Lines: 'لم يتم العثور على تفاصيل الخطأ.',
+        filteredError: 'لم يتم العثور على تفاصيل الخطأ.',
+        fullLog: 'لم يتم العثور على تفاصيل الخطأ.',
       );
     }
 
-    Map<String, dynamic> targetJob = jobs.first;
+    var targetJob = jobs.first;
     for (final j in jobs) {
-      if (j['conclusion'] == 'failure') {
+      if (j.conclusion == 'failure') {
         targetJob = j;
         break;
       }
     }
 
-    String stepName = targetJob['name']?.toString() ?? 'غير معروف';
-    final steps = ((targetJob['steps'] as List<dynamic>?) ?? const <dynamic>[])
-        .whereType<Map<String, dynamic>>()
-        .toList();
-    for (final s in steps) {
-      if (s['conclusion'] == 'failure') {
-        stepName = s['name']?.toString() ?? stepName;
+    var stepName = targetJob.name;
+    for (final s in targetJob.steps) {
+      if (s.conclusion == 'failure') {
+        stepName = s.name;
         break;
       }
     }
 
-    final jobId = (targetJob['id'] as num).toInt();
-    final logText = await _downloadJobLogs(token, owner, repo, jobId);
-    final lines = const LineSplitter().convert(logText);
-    while (lines.isNotEmpty && lines.last.trim().isEmpty) {
-      lines.removeLast();
-    }
-    final tail = lines.length > 40 ? lines.sublist(lines.length - 40) : lines;
-    return FailedJobInfo(
+    final fullLog = await _downloadJobLogs(token, owner, repo, targetJob.id);
+    final filtered = _filterErrorLines(fullLog);
+    return FailedLogSummary(
       stepName: stepName,
-      last40Lines: tail.isEmpty ? 'لا يوجد نص في سجل اللوج.' : tail.join('\n'),
+      filteredError: filtered,
+      fullLog: fullLog.trim().isEmpty ? 'لا يوجد نص في سجل البناء.' : fullLog,
     );
   }
 
@@ -749,7 +1446,10 @@ class GithubService {
     if (res.status == 401) {
       throw const UnauthorizedException();
     }
-    if (res.status == 302 || res.status == 301 || res.status == 307 || res.status == 308) {
+    if (res.status == 302 ||
+        res.status == 301 ||
+        res.status == 307 ||
+        res.status == 308) {
       final loc = res.headers.value(HttpHeaders.locationHeader);
       if (loc != null && loc.isNotEmpty) {
         final logRes = await _send(
@@ -760,13 +1460,23 @@ class GithubService {
         if (logRes.status >= 200 && logRes.status < 300) {
           return logRes.body;
         }
-        throw GithubApiException(logRes.status, _extractGithubError(logRes.body, logRes.status));
+        final raw = _extractRawMessage(logRes.body, logRes.status);
+        throw GithubApiException(
+          logRes.status,
+          _friendlyError(logRes.status, raw),
+          rawMessage: raw,
+        );
       }
     }
     if (res.status >= 200 && res.status < 300) {
       return res.body;
     }
-    throw GithubApiException(res.status, _extractGithubError(res.body, res.status));
+    final raw = _extractRawMessage(res.body, res.status);
+    throw GithubApiException(
+      res.status,
+      _friendlyError(res.status, raw),
+      rawMessage: raw,
+    );
   }
 
   Future<void> rerunWorkflow(
@@ -782,6 +1492,19 @@ class GithubService {
     );
   }
 
+  Future<void> cancelWorkflowRun(
+    String token,
+    String owner,
+    String repo,
+    int runId,
+  ) async {
+    await _apiJson(
+      token: token,
+      method: 'POST',
+      path: '/repos/$owner/$repo/actions/runs/$runId/cancel',
+    );
+  }
+
   Future<void> deleteWorkflowRun(
     String token,
     String owner,
@@ -793,5 +1516,128 @@ class GithubService {
       method: 'DELETE',
       path: '/repos/$owner/$repo/actions/runs/$runId',
     );
+  }
+
+  Future<void> dispatchWorkflow(
+    String token,
+    String owner,
+    String repo,
+    int workflowId,
+    String ref,
+  ) async {
+    await _apiJson(
+      token: token,
+      method: 'POST',
+      path: '/repos/$owner/$repo/actions/workflows/$workflowId/dispatches',
+      body: <String, dynamic>{'ref': ref},
+    );
+  }
+
+  Future<List<ArtifactInfo>> listRunArtifacts(
+    String token,
+    String owner,
+    String repo,
+    int runId,
+  ) async {
+    final data = await _apiJson(
+      token: token,
+      method: 'GET',
+      path: '/repos/$owner/$repo/actions/runs/$runId/artifacts',
+    ) as Map<String, dynamic>;
+    final list = (data['artifacts'] as List<dynamic>?) ?? const <dynamic>[];
+    final out = <ArtifactInfo>[];
+    for (final item in list) {
+      if (item is Map<String, dynamic>) {
+        final createdStr = item['created_at']?.toString();
+        out.add(ArtifactInfo(
+          id: (item['id'] as num).toInt(),
+          name: item['name']?.toString() ?? '',
+          sizeInBytes: (item['size_in_bytes'] as num?)?.toInt() ?? 0,
+          expired: item['expired'] == true,
+          createdAt: createdStr != null ? DateTime.tryParse(createdStr) : null,
+        ));
+      }
+    }
+    return out;
+  }
+
+  /// تنزيل حزمة artifact كملف zip مؤقت (يتبع 302 بدون تمرير Authorization للمضيف المحوّل إليه).
+  Future<String> downloadArtifactZip(
+    String token,
+    String owner,
+    String repo,
+    int artifactId, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final initialReq = await _http.openUrl(
+      'GET',
+      Uri.parse('$_apiBase/repos/$owner/$repo/actions/artifacts/$artifactId/zip'),
+    );
+    initialReq.followRedirects = false;
+    initialReq.headers.set(HttpHeaders.userAgentHeader, _userAgent);
+    initialReq.headers.set('Accept', 'application/vnd.github+json');
+    initialReq.headers.set('Authorization', 'Bearer $token');
+    initialReq.headers.set('X-GitHub-Api-Version', '2022-11-28');
+    final initialRes = await initialReq.close();
+
+    if (initialRes.statusCode == 401) {
+      await initialRes.drain<void>();
+      throw const UnauthorizedException();
+    }
+
+    HttpClientResponse streamRes = initialRes;
+    if (initialRes.statusCode == 302 ||
+        initialRes.statusCode == 301 ||
+        initialRes.statusCode == 307 ||
+        initialRes.statusCode == 308) {
+      final loc = initialRes.headers.value(HttpHeaders.locationHeader);
+      await initialRes.drain<void>();
+      if (loc == null || loc.isEmpty) {
+        throw const GithubApiException(502, 'تعذر الحصول على رابط تنزيل الحزمة');
+      }
+      final dlReq = await _http.openUrl('GET', Uri.parse(loc));
+      dlReq.followRedirects = true;
+      dlReq.headers.set(HttpHeaders.userAgentHeader, _userAgent);
+      streamRes = await dlReq.close();
+    }
+
+    if (streamRes.statusCode < 200 || streamRes.statusCode >= 300) {
+      final bytes = await streamRes.fold<List<int>>(
+        <int>[],
+        (acc, c) => acc..addAll(c),
+      );
+      final raw = _extractRawMessage(
+        utf8.decode(bytes, allowMalformed: true),
+        streamRes.statusCode,
+      );
+      throw GithubApiException(
+        streamRes.statusCode,
+        _friendlyError(streamRes.statusCode, raw),
+        rawMessage: raw,
+      );
+    }
+
+    final tmpFile = File(
+      '${Directory.systemTemp.path}/bynbuild_artifact_${artifactId}_${DateTime.now().millisecondsSinceEpoch}.zip',
+    );
+    final sink = tmpFile.openWrite();
+    final total = streamRes.contentLength;
+    var received = 0;
+    try {
+      await for (final chunk in streamRes) {
+        sink.add(chunk);
+        received += chunk.length;
+        if (total > 0 && onProgress != null) {
+          onProgress((received / total).clamp(0.0, 1.0));
+        }
+      }
+      await sink.flush();
+    } catch (e) {
+      await sink.close();
+      if (await tmpFile.exists()) await tmpFile.delete();
+      rethrow;
+    }
+    await sink.close();
+    return tmpFile.path;
   }
 }

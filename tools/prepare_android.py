@@ -6,8 +6,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ANDROID = ROOT / "android"
-APP_PACKAGE = "com.bynux.app"
-APP_LABEL = "رافع سورس إلى GitHub"
+APP_PACKAGE = "com.bynbuild.app"
+APP_LABEL = "bynBuild"
 
 QUERIES_BLOCK = """    <queries>
         <intent>
@@ -51,9 +51,14 @@ def patch_manifest() -> None:
     if not application:
         raise RuntimeError("application tag مفقود")
 
-    internet_perm = '<uses-permission android:name="android.permission.INTERNET"/>'
-    if internet_perm not in text:
-        text = text[: application.start()] + f"\n    {internet_perm}\n" + text[application.start() :]
+    permissions = [
+        '<uses-permission android:name="android.permission.INTERNET"/>',
+        '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>',
+    ]
+    missing = [p for p in permissions if p not in text]
+    if missing:
+        block = "\n    " + "\n    ".join(missing) + "\n"
+        text = text[: application.start()] + block + text[application.start() :]
 
     if 'android:scheme="https"' not in text:
         app_match = re.search(r"<application\b", text)
@@ -73,7 +78,7 @@ def install_native_sources() -> None:
     kotlin_root.mkdir(parents=True, exist_ok=True)
     for old in kotlin_root.rglob("MainActivity.kt"):
         old.unlink()
-    target = kotlin_root / "com" / "bynux" / "app" / "MainActivity.kt"
+    target = kotlin_root / "com" / "bynbuild" / "app" / "MainActivity.kt"
     target.parent.mkdir(parents=True, exist_ok=True)
     source = ROOT / "MainActivity.kt"
     if not source.exists():
@@ -87,7 +92,7 @@ def main() -> None:
     patch_app_build()
     patch_manifest()
     install_native_sources()
-    print("Android configuration prepared successfully.")
+    print("bynBuild Android configuration prepared successfully.")
 
 
 if __name__ == "__main__":

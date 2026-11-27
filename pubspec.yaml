@@ -1,5 +1,5 @@
-name: github_uploader
-description: رافع سورس إلى GitHub
+name: bynbuild
+description: bynBuild - رفع مشاريع السورس إلى GitHub ومتابعة البناء
 publish_to: "none"
 version: 1.0.0+1
 
