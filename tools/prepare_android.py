@@ -1,0 +1,94 @@
+from __future__ import annotations
+
+import re
+import shutil
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ANDROID = ROOT / "android"
+APP_PACKAGE = "com.bynux.app"
+APP_LABEL = "رافع سورس إلى GitHub"
+
+QUERIES_BLOCK = """    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
+"""
+
+
+def patch_app_build() -> None:
+    path = ANDROID / "app" / "build.gradle.kts"
+    kts = path.exists()
+    if not kts:
+        path = ANDROID / "app" / "build.gradle"
+    if not path.exists():
+        raise RuntimeError("Flutter لم ينشئ app/build.gradle(.kts)")
+
+    text = path.read_text(encoding="utf-8")
+    if kts:
+        text = re.sub(r'namespace\s*=\s*"[^"]+"', f'namespace = "{APP_PACKAGE}"', text, count=1)
+        text = re.sub(r'applicationId\s*=\s*"[^"]+"', f'applicationId = "{APP_PACKAGE}"', text, count=1)
+        text = re.sub(r"minSdk\s*=\s*[^\n]+", "minSdk = 24", text, count=1)
+        text = re.sub(r"minSdkVersion\s+[^\n]+", "minSdkVersion 24", text, count=1)
+    else:
+        text = re.sub(r"namespace\s*[= ]\s*[\"'][^\"']+[\"']", f'namespace "{APP_PACKAGE}"', text, count=1)
+        text = re.sub(r"applicationId\s*(?:=\s*)?[\"'][^\"']+[\"']", f'applicationId "{APP_PACKAGE}"', text, count=1)
+        text = re.sub(r"minSdkVersion\s+[^\n]+", "minSdkVersion 24", text, count=1)
+        text = re.sub(r"minSdk\s*=\s*[^\n]+", "minSdk 24", text, count=1)
+    path.write_text(text, encoding="utf-8")
+
+
+def patch_manifest() -> None:
+    path = ANDROID / "app" / "src" / "main" / "AndroidManifest.xml"
+    if not path.exists():
+        raise RuntimeError("AndroidManifest.xml مفقود")
+    text = path.read_text(encoding="utf-8")
+    text = re.sub(r'android:label="[^"]*"', f'android:label="{APP_LABEL}"', text, count=1)
+
+    application = re.search(r"<application\b", text)
+    if not application:
+        raise RuntimeError("application tag مفقود")
+
+    internet_perm = '<uses-permission android:name="android.permission.INTERNET"/>'
+    if internet_perm not in text:
+        text = text[: application.start()] + f"\n    {internet_perm}\n" + text[application.start() :]
+
+    if 'android:scheme="https"' not in text:
+        app_match = re.search(r"<application\b", text)
+        if app_match:
+            text = text[: app_match.start()] + QUERIES_BLOCK + text[app_match.start() :]
+
+    if "android:allowBackup=" in text:
+        text = re.sub(r'android:allowBackup="[^"]*"', 'android:allowBackup="false"', text, count=1)
+    else:
+        text = text.replace("<application", '<application android:allowBackup="false"', 1)
+
+    path.write_text(text, encoding="utf-8")
+
+
+def install_native_sources() -> None:
+    kotlin_root = ANDROID / "app" / "src" / "main" / "kotlin"
+    kotlin_root.mkdir(parents=True, exist_ok=True)
+    for old in kotlin_root.rglob("MainActivity.kt"):
+        old.unlink()
+    target = kotlin_root / "com" / "bynux" / "app" / "MainActivity.kt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    source = ROOT / "MainActivity.kt"
+    if not source.exists():
+        raise RuntimeError("MainActivity.kt غير موجود في جذر المشروع")
+    shutil.copy2(source, target)
+
+
+def main() -> None:
+    if not ANDROID.exists():
+        raise SystemExit("android directory is missing; run flutter create first")
+    patch_app_build()
+    patch_manifest()
+    install_native_sources()
+    print("Android configuration prepared successfully.")
+
+
+if __name__ == "__main__":
+    main()
