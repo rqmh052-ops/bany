@@ -1139,7 +1139,7 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       _cleanupTempZip();
       String? resolvedPath = f.path;
-      int? size = f.size;
+      int? size = f.lengthSync() ?? await f.length();
       if (resolvedPath == null || resolvedPath.isEmpty) {
         final bytes = await f.readAsBytes();
         final tmp = File(
