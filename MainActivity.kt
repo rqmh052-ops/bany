@@ -81,13 +81,40 @@ class MainActivity : FlutterActivity() {
                 }
                 "getProjectsFilter" -> {
                     val prefs = applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    val mode = prefs.getString("projects_filter", "all") ?: "all"
+                    val mode = prefs.getString("projects_filter2", "app_only") ?: "app_only"
                     result.success(if (mode == "app_only") "app_only" else "all")
                 }
                 "saveProjectsFilter" -> {
                     val mode = if (call.argument<String>("mode") == "app_only") "app_only" else "all"
                     val prefs = applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    prefs.edit().putString("projects_filter", mode).apply()
+                    prefs.edit().putString("projects_filter2", mode).apply()
+                    result.success(true)
+                }
+                "cacheGet" -> {
+                    val prefs = applicationContext.getSharedPreferences("bynbuild_cache", Context.MODE_PRIVATE)
+                    result.success(prefs.getString(call.argument<String>("key").orEmpty(), null))
+                }
+                "cachePut" -> {
+                    val prefs = applicationContext.getSharedPreferences("bynbuild_cache", Context.MODE_PRIVATE)
+                    prefs.edit()
+                        .putString(call.argument<String>("key").orEmpty(), call.argument<String>("value").orEmpty())
+                        .apply()
+                    result.success(true)
+                }
+                "cacheClear" -> {
+                    applicationContext.getSharedPreferences("bynbuild_cache", Context.MODE_PRIVATE)
+                        .edit().clear().apply()
+                    result.success(true)
+                }
+                "keepScreenOn" -> {
+                    val on = call.argument<Boolean>("on") ?: false
+                    runOnUiThread {
+                        if (on) {
+                            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                    }
                     result.success(true)
                 }
                 "saveDeviceFlow" -> {

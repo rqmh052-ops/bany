@@ -34,33 +34,60 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
   @override
   void initState() {
     super.initState();
+    ConnectionMonitor.instance.restored.addListener(_onRestored);
     unawaited(_init());
   }
 
   @override
   void dispose() {
+    ConnectionMonitor.instance.restored.removeListener(_onRestored);
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _onRestored() {
+    if (mounted) unawaited(_load(silent: true));
   }
 
   Future<void> _init() async {
     final savedMode = await NativeBridge.getProjectsFilter();
     if (mounted) setState(() => _mode = savedMode);
-    await _load();
+    // عرض فوري من التخزين المحلي ثم تحديث في الخلفية
+    final cached = await LocalCache.read('repos');
+    if (cached is List && mounted) {
+      final list = cached
+          .whereType<Map<String, dynamic>>()
+          .map(GithubRepo.fromJson)
+          .toList();
+      if (list.isNotEmpty) {
+        setState(() {
+          _allRepos = list;
+          _loading = false;
+        });
+      }
+    }
+    await _load(silent: _allRepos.isNotEmpty);
   }
 
-  Future<void> _load() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  Future<void> _load({bool silent = false}) async {
+    if (_allRepos.isEmpty) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
     try {
       final list = await GithubService.instance.listAllUserRepos(widget.token);
       if (!mounted) return;
       setState(() {
         _allRepos = list;
         _loading = false;
+        _error = null;
       });
+      unawaited(LocalCache.write(
+        'repos',
+        list.map((r) => r.toJson()).toList(),
+      ));
     } on UnauthorizedException {
       if (mounted) Navigator.pop(context);
       await widget.onUnauthorized();
@@ -68,7 +95,8 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = e.toString();
+        // عند وجود قائمة محفوظة نكتفي بشريط الاتصال بدل رسالة خطأ
+        if (_allRepos.isEmpty) _error = e.toString();
       });
     }
   }
@@ -98,7 +126,7 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
                 PopupMenuButton<ProjectsFilterMode>(
                   tooltip: 'تصفية المشاريع',
                   color: C.surface,
-                  icon: const Icon(Icons.more_vert, color: C.text),
+                  icon: const Icon(Icons.filter_list_rounded, color: C.text),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(12),
                     side: const BorderSide(color: C.borderHi),
@@ -143,6 +171,7 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
                 ),
               ],
             ),
+            const ConnectionBanner(),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
               child: TextField(
@@ -192,7 +221,7 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
                                 label: 'تحديث',
                                 icon: Icons.refresh_rounded,
                                 height: 44,
-                                onPressed: _load,
+                                onPressed: () => _load(),
                               ),
                             ],
                           ),
@@ -200,7 +229,7 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
                       : RefreshIndicator(
                           color: C.accent,
                           backgroundColor: C.surface,
-                          onRefresh: _load,
+                          onRefresh: () => _load(),
                           child: visible.isEmpty
                               ? ListView(
                                   physics:

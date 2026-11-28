@@ -67,6 +67,7 @@ class _ProjectScreenState extends State<ProjectScreen> {
               back: true,
               ltrTitle: true,
             ),
+            const ConnectionBanner(),
             if (!widget.buildOnly)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
@@ -96,6 +97,7 @@ class _ProjectScreenState extends State<ProjectScreen> {
                           repo: widget.repo,
                           onUnauthorized: widget.onUnauthorized,
                           onZipUploaded: _onZipUploaded,
+                          active: _tabIndex == 0,
                         ),
                         BuildTab(
                           key: _buildTabKey,

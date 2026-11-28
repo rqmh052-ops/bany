@@ -38,10 +38,12 @@ class BuildTab extends StatefulWidget {
 
 class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
   bool _loading = true;
+  bool _refreshing = false;
   bool _noWorkflow = false;
   bool _searchingCommitRun = false;
   bool _busyAction = false;
   bool _appResumed = true;
+  bool _cancelling = false;
 
   List<WorkflowInfo> _workflows = const <WorkflowInfo>[];
   List<WorkflowRunInfo> _runs = const <WorkflowRunInfo>[];
@@ -49,6 +51,10 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
   List<WorkflowJobInfo> _jobs = const <WorkflowJobInfo>[];
   FailedLogSummary? _failedSummary;
   bool _loadingLog = false;
+  bool _logFailed = false;
+
+  // تشغيلات حُذفت للتو (GitHub قد يستمر بإرجاعها لثوانٍ)
+  final Set<int> _deletedIds = <int>{};
 
   // تنزيل APK
   bool _downloadingApk = false;
@@ -60,7 +66,12 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
   List<String> _skippedLarge = const <String>[];
 
   String? _errorMsg;
+  String? _noteMsg;
+
+  // جيل للتحميلات (يمنع تداخلها) وجيل منفصل للمتابعة الدورية
+  int _loadGen = 0;
   int _pollGen = 0;
+  Timer? _tick;
 
   bool get _canPoll => mounted && widget.isVisible && _appResumed;
 
@@ -68,8 +79,14 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    ConnectionMonitor.instance.restored.addListener(_onConnectionRestored);
     _uploadedCount = widget.uploadedCount;
     _skippedLarge = widget.skippedLarge;
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && widget.isVisible && (_currentRun?.isActive ?? false)) {
+        setState(() {});
+      }
+    });
     if (widget.initialCommitSha != null && widget.initialCommitSha!.isNotEmpty) {
       unawaited(_startForCommit(
         widget.initialCommitSha!,
@@ -94,27 +111,44 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _appResumed = true;
+      if (!ConnectionMonitor.instance.online.value) {
+        unawaited(ConnectionMonitor.instance.probeNow());
+      }
       _resumePollingIfActive();
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive) {
       _appResumed = false;
-      _pollGen++;
+      _pollGen++; // يوقف المتابعة الدورية فقط، ولا يلغي أي تحميل جارٍ
     }
   }
 
   @override
   void dispose() {
     _pollGen++;
+    _loadGen++;
+    _tick?.cancel();
+    ConnectionMonitor.instance.restored.removeListener(_onConnectionRestored);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
+  void _onConnectionRestored() {
+    if (!mounted || _loading || _searchingCommitRun || _busyAction) return;
+    // عاد الاتصال: نحدّث بهدوء ونستأنف المتابعة بدون إظهار أي خطأ قديم
+    unawaited(_loadLatest(silent: true));
+  }
+
   void _resumePollingIfActive() {
     final r = _currentRun;
-    if (_canPoll && r != null && r.isActive) {
-      final gen = ++_pollGen;
-      unawaited(_pollActiveRun(gen, r.id));
+    if (_canPoll && r != null && r.isActive && !_loading && !_searchingCommitRun) {
+      _startPolling(r.id, immediate: true);
     }
+  }
+
+  void _startPolling(int runId, {bool immediate = false}) {
+    if (!_canPoll) return;
+    final gen = ++_pollGen;
+    unawaited(_pollActiveRun(gen, runId, immediate: immediate));
   }
 
   /// استدعاء من شاشة المشروع بعد رفع ZIP فوق مشروع موجود
@@ -137,19 +171,27 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
 
   Future<void> _on401() async {
     _pollGen++;
+    _loadGen++;
     if (mounted) Navigator.pop(context);
     await widget.onUnauthorized();
   }
 
-  Future<void> _loadLatest() async {
-    final gen = ++_pollGen;
+  bool _isNet(Object e) => e is GithubApiException && e.isNetwork;
+
+  List<WorkflowRunInfo> _withoutDeleted(List<WorkflowRunInfo> runs) =>
+      runs.where((r) => !_deletedIds.contains(r.id)).toList();
+
+  /// تحميل آخر تشغيلات المشروع. silent = تحديث هادئ يُبقي المحتوى ظاهراً (بدون وميض).
+  Future<void> _loadLatest({bool silent = false}) async {
+    final lg = ++_loadGen;
+    _pollGen++;
+    final hasData = _currentRun != null || _runs.isNotEmpty;
     setState(() {
-      _loading = true;
+      _loading = !hasData;
+      _refreshing = hasData;
       _noWorkflow = false;
       _searchingCommitRun = false;
       _errorMsg = null;
-      _failedSummary = null;
-      _savedApk = null;
     });
     try {
       final wfs = await GithubService.instance.listWorkflows(
@@ -157,7 +199,7 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
         widget.repo.owner,
         widget.repo.name,
       );
-      if (!mounted || gen != _pollGen) return;
+      if (!mounted || lg != _loadGen) return;
       if (wfs.isEmpty) {
         setState(() {
           _workflows = const <WorkflowInfo>[];
@@ -166,38 +208,67 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
           _jobs = const <WorkflowJobInfo>[];
           _noWorkflow = true;
           _loading = false;
+          _refreshing = false;
         });
         return;
       }
 
-      final runs = await GithubService.instance.listWorkflowRuns(
+      final fetched = await GithubService.instance.listWorkflowRuns(
         widget.token,
         widget.repo.owner,
         widget.repo.name,
         branch: widget.repo.defaultBranch,
         perPage: 10,
       );
-      if (!mounted || gen != _pollGen) return;
+      if (!mounted || lg != _loadGen) return;
+      final runs = _withoutDeleted(fetched);
       final latest = runs.isNotEmpty ? runs.first : null;
+
+      // نتابع الأحدث إن كان المستخدم عليه، وإلا نُبقي التشغيلة التي اختارها
+      final prev = _currentRun;
+      final prevId = prev?.id;
+      var follow = true;
+      if (prevId != null && _runs.isNotEmpty && _runs.first.id != prevId) {
+        follow = !runs.any((r) => r.id == prevId);
+      }
+      WorkflowRunInfo? target = latest;
+      if (!follow) {
+        for (final r in runs) {
+          if (r.id == prevId) {
+            target = r;
+            break;
+          }
+        }
+      }
+      final changedRun = target?.id != prevId;
       setState(() {
         _workflows = wfs;
         _runs = runs;
-        _currentRun = latest;
+        _currentRun = target;
         _loading = false;
-      });
-      if (latest != null) {
-        await _syncRunDetails(gen, latest);
-        if (latest.isActive && _canPoll) {
-          unawaited(_pollActiveRun(gen, latest.id));
+        _refreshing = false;
+        if (changedRun) {
+          _jobs = const <WorkflowJobInfo>[];
+          _failedSummary = null;
+          _logFailed = false;
+          _savedApk = null;
+          _cancelling = false;
         }
+        if (target == null || target.isCompleted) _cancelling = false;
+      });
+      if (target != null) {
+        await _syncRunDetails(target);
+        if (target.isActive) _startPolling(target.id);
       }
     } on UnauthorizedException {
       await _on401();
     } catch (e) {
-      if (!mounted || gen != _pollGen) return;
+      if (!mounted || lg != _loadGen) return;
       setState(() {
         _loading = false;
-        _errorMsg = e.toString();
+        _refreshing = false;
+        // مع وجود بيانات معروضة وانقطاع شبكة نكتفي بشريط الاتصال
+        if (!(hasData && _isNet(e))) _errorMsg = e.toString();
       });
     }
   }
@@ -206,16 +277,21 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
     String commitSha, {
     bool? hasUploadedWorkflow,
   }) async {
-    final gen = ++_pollGen;
+    final lg = ++_loadGen;
+    _pollGen++;
     setState(() {
       _loading = false;
+      _refreshing = false;
       _noWorkflow = false;
       _searchingCommitRun = true;
       _errorMsg = null;
+      _noteMsg = null;
       _currentRun = null;
       _jobs = const <WorkflowJobInfo>[];
       _failedSummary = null;
+      _logFailed = false;
       _savedApk = null;
+      _cancelling = false;
     });
     try {
       final wfs = await GithubService.instance.listWorkflows(
@@ -223,7 +299,7 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
         widget.repo.owner,
         widget.repo.name,
       );
-      if (!mounted || gen != _pollGen) return;
+      if (!mounted || lg != _loadGen) return;
       _workflows = wfs;
 
       if (hasUploadedWorkflow != true && wfs.isEmpty) {
@@ -235,36 +311,52 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
       }
 
       WorkflowRunInfo? found;
-      for (var i = 0; i < 12; i++) {
-        if (!mounted || gen != _pollGen) return;
-        found = await GithubService.instance.findRunForCommit(
+      for (var i = 0; i < 15; i++) {
+        if (!mounted || lg != _loadGen) return;
+        try {
+          found = await GithubService.instance.findRunForCommit(
+            widget.token,
+            widget.repo.owner,
+            widget.repo.name,
+            commitSha,
+          );
+        } on UnauthorizedException {
+          rethrow;
+        } catch (_) {
+          // خطأ مؤقت أو انقطاع: نكمل المحاولة
+        }
+        if (found != null) break;
+        if (i < 14) {
+          await Future<void>.delayed(const Duration(seconds: 4));
+        }
+      }
+      if (!mounted || lg != _loadGen) return;
+
+      var runs = const <WorkflowRunInfo>[];
+      try {
+        runs = _withoutDeleted(await GithubService.instance.listWorkflowRuns(
           widget.token,
           widget.repo.owner,
           widget.repo.name,
-          commitSha,
-        );
-        if (found != null) break;
-        if (i < 11) {
-          await Future<void>.delayed(const Duration(seconds: 5));
-        }
+          branch: widget.repo.defaultBranch,
+          perPage: 10,
+        ));
+      } on UnauthorizedException {
+        rethrow;
+      } catch (_) {}
+      var refreshedWfs = wfs;
+      if (wfs.isEmpty) {
+        try {
+          refreshedWfs = await GithubService.instance.listWorkflows(
+            widget.token,
+            widget.repo.owner,
+            widget.repo.name,
+          );
+        } on UnauthorizedException {
+          rethrow;
+        } catch (_) {}
       }
-      if (!mounted || gen != _pollGen) return;
-
-      final runs = await GithubService.instance.listWorkflowRuns(
-        widget.token,
-        widget.repo.owner,
-        widget.repo.name,
-        branch: widget.repo.defaultBranch,
-        perPage: 10,
-      );
-      final refreshedWfs = wfs.isEmpty
-          ? await GithubService.instance.listWorkflows(
-              widget.token,
-              widget.repo.owner,
-              widget.repo.name,
-            )
-          : wfs;
-      if (!mounted || gen != _pollGen) return;
+      if (!mounted || lg != _loadGen) return;
 
       if (found == null && refreshedWfs.isEmpty && runs.isEmpty) {
         setState(() {
@@ -274,23 +366,26 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
         return;
       }
 
-      final active = found ?? (runs.isNotEmpty ? runs.first : null);
+      final run = found;
       setState(() {
         _workflows = refreshedWfs;
         _runs = runs;
-        _currentRun = active;
+        _currentRun = run;
         _searchingCommitRun = false;
-      });
-      if (active != null) {
-        await _syncRunDetails(gen, active);
-        if (active.isActive && _canPoll) {
-          unawaited(_pollActiveRun(gen, active.id));
+        if (run == null) {
+          // لا نعرض تشغيلة قديمة على أنها الجديدة
+          _noteMsg =
+              'لم يبدأ تشغيل جديد لهذا الرفع بعد. اسحب للتحديث أو اضغط «ابدأ بناء».';
         }
+      });
+      if (run != null) {
+        await _syncRunDetails(run);
+        if (run.isActive) _startPolling(run.id);
       }
     } on UnauthorizedException {
       await _on401();
     } catch (e) {
-      if (!mounted || gen != _pollGen) return;
+      if (!mounted || lg != _loadGen) return;
       setState(() {
         _searchingCommitRun = false;
         _errorMsg = e.toString();
@@ -298,7 +393,7 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _syncRunDetails(int gen, WorkflowRunInfo run) async {
+  Future<void> _syncRunDetails(WorkflowRunInfo run) async {
     try {
       final jobs = await GithubService.instance.getRunJobs(
         widget.token,
@@ -306,100 +401,145 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
         widget.repo.name,
         run.id,
       );
-      if (!mounted || gen != _pollGen) return;
+      if (!mounted || _currentRun?.id != run.id) return;
       setState(() => _jobs = jobs);
 
       if (run.isFailed) {
-        setState(() => _loadingLog = true);
-        final summary = await GithubService.instance.getFailedLogSummary(
-          widget.token,
-          widget.repo.owner,
-          widget.repo.name,
-          run.id,
-        );
-        if (!mounted || gen != _pollGen) return;
         setState(() {
-          _failedSummary = summary;
-          _loadingLog = false;
+          _loadingLog = true;
+          _logFailed = false;
         });
+        try {
+          final summary = await GithubService.instance.getFailedLogSummary(
+            widget.token,
+            widget.repo.owner,
+            widget.repo.name,
+            run.id,
+          );
+          if (!mounted || _currentRun?.id != run.id) return;
+          setState(() => _failedSummary = summary);
+        } on UnauthorizedException {
+          rethrow;
+        } catch (_) {
+          if (mounted && _currentRun?.id == run.id) {
+            setState(() => _logFailed = true);
+          }
+        } finally {
+          if (mounted && _loadingLog) setState(() => _loadingLog = false);
+        }
       }
     } on UnauthorizedException {
       await _on401();
     } catch (e) {
-      if (!mounted || gen != _pollGen) return;
+      if (!mounted) return;
       setState(() {
         _loadingLog = false;
-        _errorMsg = e.toString();
+        if (!_isNet(e)) _errorMsg = e.toString();
       });
     }
   }
 
-  Future<void> _pollActiveRun(int gen, int runId) async {
+  Future<void> _pollActiveRun(int gen, int runId, {bool immediate = false}) async {
+    var failures = 0;
+    var first = immediate;
     while (_canPoll && gen == _pollGen) {
-      await Future<void>.delayed(const Duration(seconds: 5));
+      if (!first) {
+        final w = 4 << failures;
+        await Future<void>.delayed(Duration(seconds: w > 30 ? 30 : w));
+      }
+      first = false;
       if (!_canPoll || gen != _pollGen) return;
       try {
-        final updated = await GithubService.instance.getRun(
-          widget.token,
-          widget.repo.owner,
-          widget.repo.name,
-          runId,
-        );
-        final jobs = await GithubService.instance.getRunJobs(
-          widget.token,
-          widget.repo.owner,
-          widget.repo.name,
-          runId,
-        );
+        final res = await Future.wait<Object>(<Future<Object>>[
+          GithubService.instance.getRun(
+            widget.token,
+            widget.repo.owner,
+            widget.repo.name,
+            runId,
+          ),
+          GithubService.instance.getRunJobs(
+            widget.token,
+            widget.repo.owner,
+            widget.repo.name,
+            runId,
+          ),
+        ]);
         if (!mounted || gen != _pollGen) return;
-        final updatedRuns = _runs
-            .map((r) => r.id == updated.id ? updated : r)
-            .toList();
+        failures = 0;
+        final updated = res[0] as WorkflowRunInfo;
+        final jobs = res[1] as List<WorkflowJobInfo>;
+        final updatedRuns =
+            _runs.map((r) => r.id == updated.id ? updated : r).toList();
         setState(() {
           _currentRun = updated;
           _jobs = jobs;
           _runs = updatedRuns;
+          _errorMsg = null; // أي خطأ سابق في المتابعة انتهى بنجاح هذه المرة
+          if (updated.isCompleted) _cancelling = false;
         });
         if (updated.isCompleted) {
-          if (updated.isFailed) {
-            await _syncRunDetails(gen, updated);
-          }
+          if (updated.isFailed) await _syncRunDetails(updated);
           return;
         }
       } on UnauthorizedException {
         await _on401();
         return;
-      } catch (e) {
+      } on GithubApiException catch (e) {
         if (!mounted || gen != _pollGen) return;
-        setState(() => _errorMsg = e.toString());
-        return;
+        if (e.statusCode == 404) {
+          // التشغيلة اختفت (حُذفت من مكان آخر)
+          unawaited(_loadLatest(silent: true));
+          return;
+        }
+        failures = failures < 3 ? failures + 1 : failures;
+        // الانقطاع لا يوقف المتابعة؛ الأخطاء الأخرى المتكررة فقط
+        if (!e.isNetwork) {
+          _pollOtherFailures++;
+          if (_pollOtherFailures >= 6) {
+            _pollOtherFailures = 0;
+            setState(() => _errorMsg = e.toString());
+            return;
+          }
+        }
+      } catch (_) {
+        if (!mounted || gen != _pollGen) return;
+        failures = failures < 3 ? failures + 1 : failures;
       }
     }
   }
 
+  int _pollOtherFailures = 0;
+
   Future<void> _selectRun(WorkflowRunInfo run) async {
-    final gen = ++_pollGen;
+    final lg = ++_loadGen;
+    _pollGen++;
     setState(() {
+      if (_currentRun?.id != run.id) {
+        _jobs = const <WorkflowJobInfo>[];
+        _failedSummary = null;
+        _logFailed = false;
+        _savedApk = null;
+        _cancelling = false;
+      }
       _currentRun = run;
-      _jobs = const <WorkflowJobInfo>[];
-      _failedSummary = null;
-      _savedApk = null;
       _errorMsg = null;
+      _noteMsg = null;
     });
-    await _syncRunDetails(gen, run);
-    if (run.isActive && _canPoll) {
-      unawaited(_pollActiveRun(gen, run.id));
-    }
+    await _syncRunDetails(run);
+    if (!mounted || lg != _loadGen) return;
+    if (run.isActive) _startPolling(run.id);
   }
 
   Future<void> _rerun() async {
     final run = _currentRun;
-    if (_busyAction || run == null) return;
-    final gen = ++_pollGen;
+    if (_busyAction || run == null || run.isActive) return;
+    _pollGen++;
     setState(() {
       _busyAction = true;
       _errorMsg = null;
+      _noteMsg = null;
       _failedSummary = null;
+      _logFailed = false;
       _savedApk = null;
     });
     try {
@@ -416,16 +556,17 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
         widget.repo.name,
         run.id,
       );
-      if (!mounted || gen != _pollGen) return;
+      if (!mounted) return;
       setState(() {
         _currentRun = updated;
+        _runs = _runs.map((r) => r.id == updated.id ? updated : r).toList();
         _busyAction = false;
       });
-      if (_canPoll) unawaited(_pollActiveRun(gen, updated.id));
+      _startPolling(updated.id, immediate: true);
     } on UnauthorizedException {
       await _on401();
     } catch (e) {
-      if (!mounted || gen != _pollGen) return;
+      if (!mounted) return;
       setState(() {
         _busyAction = false;
         _errorMsg = e.toString();
@@ -435,10 +576,19 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
 
   Future<void> _cancelRun() async {
     final run = _currentRun;
-    if (_busyAction || run == null || !run.isActive) return;
+    if (_busyAction || _cancelling || run == null || !run.isActive) return;
+    final ok = await confirmDialog(
+      context,
+      title: 'إيقاف البناء',
+      message: 'هل تريد إيقاف هذا البناء الآن؟',
+      confirmLabel: 'إيقاف',
+      danger: true,
+    );
+    if (!ok || !mounted) return;
     setState(() {
       _busyAction = true;
       _errorMsg = null;
+      _noteMsg = null;
     });
     try {
       await GithubService.instance.cancelWorkflowRun(
@@ -448,11 +598,16 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
         run.id,
       );
       if (!mounted) return;
-      setState(() => _busyAction = false);
+      // نبقي الواجهة كما هي بحالة «جارٍ الإيقاف» ونتابع حتى الإنهاء الفعلي (بدون وميض)
+      setState(() {
+        _busyAction = false;
+        _cancelling = true;
+      });
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('تم إرسال أمر إيقاف البناء')),
       );
-      await _loadLatest();
+      _startPolling(run.id, immediate: true);
+      unawaited(_forceCancelIfStuck(run.id));
     } on UnauthorizedException {
       await _on401();
     } catch (e) {
@@ -464,40 +619,43 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
     }
   }
 
+  /// إن بقي الإيقاف معلّقاً أكثر من 45 ثانية نستخدم الإيقاف القسري.
+  Future<void> _forceCancelIfStuck(int runId) async {
+    await Future<void>.delayed(const Duration(seconds: 45));
+    if (!mounted) return;
+    final r = _currentRun;
+    if (!_cancelling || r == null || r.id != runId || !r.isActive) return;
+    try {
+      await GithubService.instance.forceCancelWorkflowRun(
+        widget.token,
+        widget.repo.owner,
+        widget.repo.name,
+        runId,
+      );
+    } catch (_) {}
+  }
+
   Future<void> _deleteRun() async {
     final run = _currentRun;
     if (_busyAction || run == null) return;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: C.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: const BorderSide(color: C.borderHi),
-        ),
-        title: const Text('تأكيد الحذف',
-            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
-        content: const Text('هل تريد حذف هذه التشغيلة من سجل البناء؟',
-            style: TextStyle(fontSize: 14, color: C.muted)),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('إلغاء'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(foregroundColor: C.error),
-            child: const Text('حذف'),
-          ),
-        ],
-      ),
+    if (run.isActive) {
+      setState(() => _noteMsg = 'أوقف البناء أولاً، فلا يمكن حذف تشغيلة قيد العمل.');
+      return;
+    }
+    final ok = await confirmDialog(
+      context,
+      title: 'تأكيد الحذف',
+      message: 'هل تريد حذف هذه التشغيلة من سجل البناء؟',
+      confirmLabel: 'حذف',
+      danger: true,
     );
-    if (ok != true || !mounted) return;
+    if (!ok || !mounted) return;
 
     _pollGen++;
     setState(() {
       _busyAction = true;
       _errorMsg = null;
+      _noteMsg = null;
     });
     try {
       await GithubService.instance.deleteWorkflowRun(
@@ -506,29 +664,54 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
         widget.repo.name,
         run.id,
       );
-      if (!mounted) return;
-      setState(() => _busyAction = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('تم حذف التشغيلة بنجاح')),
-      );
-      await _loadLatest();
     } on UnauthorizedException {
       await _on401();
+      return;
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _busyAction = false;
         _errorMsg = e.toString();
       });
+      return;
     }
+    if (!mounted) return;
+
+    // تحديث فوري للواجهة بدون إعادة تحميل: نزيل التشغيلة ونعرض التي تليها
+    _deletedIds.add(run.id);
+    final remaining = _runs.where((r) => r.id != run.id).toList();
+    final next = remaining.isNotEmpty ? remaining.first : null;
+    setState(() {
+      _busyAction = false;
+      _runs = remaining;
+      _currentRun = next;
+      _jobs = const <WorkflowJobInfo>[];
+      _failedSummary = null;
+      _logFailed = false;
+      _savedApk = null;
+      _cancelling = false;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('تم حذف التشغيلة بنجاح')),
+    );
+    if (next != null) {
+      await _syncRunDetails(next);
+      if (mounted && next.isActive) _startPolling(next.id);
+    }
+    // مزامنة هادئة لاحقاً لجلب تشغيلات أقدم تظهر بعد الحذف
+    unawaited(Future<void>.delayed(const Duration(seconds: 3), () {
+      if (mounted && !_busyAction) unawaited(_loadLatest(silent: true));
+    }));
   }
 
   Future<void> _dispatchBuild() async {
     if (_busyAction || _workflows.isEmpty) return;
     final wf = _workflows.first;
+    final known = _runs.map((r) => r.id).toSet();
     setState(() {
       _busyAction = true;
       _errorMsg = null;
+      _noteMsg = null;
     });
     try {
       await GithubService.instance.dispatchWorkflow(
@@ -538,23 +721,91 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
         wf.id,
         widget.repo.defaultBranch,
       );
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('تم إرسال طلب بدء بناء جديد')),
-      );
-      await Future<void>.delayed(const Duration(seconds: 3));
-      if (!mounted) return;
-      setState(() => _busyAction = false);
-      await _loadLatest();
     } on UnauthorizedException {
       await _on401();
+      return;
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _busyAction = false;
         _errorMsg = e.toString();
       });
+      return;
     }
+    if (!mounted) return;
+
+    final lg = ++_loadGen;
+    _pollGen++;
+    setState(() {
+      _busyAction = false;
+      _searchingCommitRun = true;
+      _currentRun = null;
+      _jobs = const <WorkflowJobInfo>[];
+      _failedSummary = null;
+      _logFailed = false;
+      _savedApk = null;
+      _cancelling = false;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('تم إرسال طلب بدء بناء جديد')),
+    );
+
+    // نبحث عن التشغيلة الجديدة فعلاً (غير الموجودة سابقاً) بدل الاكتفاء بانتظار ثابت
+    WorkflowRunInfo? found;
+    var latestRuns = const <WorkflowRunInfo>[];
+    for (var i = 0; i < 15; i++) {
+      await Future<void>.delayed(Duration(seconds: i == 0 ? 2 : 3));
+      if (!mounted || lg != _loadGen) return;
+      try {
+        latestRuns = _withoutDeleted(
+          await GithubService.instance.listWorkflowRuns(
+            widget.token,
+            widget.repo.owner,
+            widget.repo.name,
+            branch: widget.repo.defaultBranch,
+            perPage: 10,
+          ),
+        );
+        for (final r in latestRuns) {
+          if (!known.contains(r.id)) {
+            found = r;
+            break;
+          }
+        }
+      } on UnauthorizedException {
+        await _on401();
+        return;
+      } catch (_) {}
+      if (found != null) break;
+    }
+    if (!mounted || lg != _loadGen) return;
+
+    final run = found;
+    if (run == null) {
+      setState(() {
+        _searchingCommitRun = false;
+        _noteMsg = 'لم يظهر تشغيل جديد بعد، اسحب للتحديث بعد قليل.';
+      });
+      unawaited(_loadLatest(silent: true));
+      return;
+    }
+    setState(() {
+      _searchingCommitRun = false;
+      _currentRun = run;
+      _runs = latestRuns;
+    });
+    await _syncRunDetails(run);
+    if (mounted && run.isActive) _startPolling(run.id, immediate: true);
+  }
+
+  String _elapsed(DateTime? start) {
+    if (start == null) return '';
+    final d = DateTime.now().difference(start.toLocal());
+    final sec = d.inSeconds < 0 ? 0 : d.inSeconds;
+    final h = sec ~/ 3600;
+    final m = ((sec % 3600) ~/ 60).toString().padLeft(2, '0');
+    final s = (sec % 60).toString().padLeft(2, '0');
+    return h > 0 ? '$h:$m:$s' : '$m:$s';
   }
 
   Future<void> _downloadApk() async {
@@ -648,8 +899,17 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
   }
 
   ({String label, Color color, IconData icon, bool spinning}) _runMeta(
-      WorkflowRunInfo? r) {
-    if (_searchingCommitRun) {
+      WorkflowRunInfo? r,
+      {bool row = false}) {
+    if (!row && _cancelling && r != null && r.isActive) {
+      return (
+        label: 'جارٍ الإيقاف...',
+        color: C.warn,
+        icon: Icons.stop_circle_outlined,
+        spinning: true,
+      );
+    }
+    if (!row && _searchingCommitRun) {
       return (
         label: 'في الانتظار',
         color: C.warn,
@@ -760,11 +1020,22 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
     return RefreshIndicator(
       color: C.accent,
       backgroundColor: C.surface,
-      onRefresh: _loadLatest,
+      onRefresh: () => _loadLatest(silent: true),
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: <Widget>[
+          if (_refreshing) ...<Widget>[
+            ClipRRect(
+              borderRadius: BorderRadius.circular(2),
+              child: const LinearProgressIndicator(
+                minHeight: 2.5,
+                backgroundColor: C.border,
+                color: C.accent,
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
           if (_uploadedCount != null) ...<Widget>[
             Container(
               padding: const EdgeInsets.all(12),
@@ -858,7 +1129,10 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
                     ),
                     if (_currentRun?.createdAt != null)
                       Text(
-                        formatRelativeTime(_currentRun!.createdAt),
+                        _currentRun!.isActive
+                            ? 'المدة ${_elapsed(_currentRun!.createdAt)}'
+                            : formatRelativeTime(_currentRun!.createdAt),
+                        textDirection: TextDirection.ltr,
                         style: const TextStyle(fontSize: 12, color: C.dim),
                       ),
                   ]),
@@ -925,7 +1199,22 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
                   // فشل البناء: الخطوة الفاشلة + سطور الخطأ المصفاة + نسخ + عرض اللوج كاملاً
                   if (_currentRun != null && _currentRun!.isFailed) ...<Widget>[
                     const SizedBox(height: 12),
-                    if (_loadingLog || _failedSummary == null)
+                    if (_logFailed && _failedSummary == null && !_loadingLog)
+                      Row(children: <Widget>[
+                        const Icon(Icons.error_outline_rounded,
+                            size: 16, color: C.error),
+                        const SizedBox(width: 8),
+                        const Expanded(
+                          child: Text('تعذر تحميل سجل الخطأ',
+                              style:
+                                  TextStyle(fontSize: 13, color: C.muted)),
+                        ),
+                        TextButton(
+                          onPressed: () => _syncRunDetails(_currentRun!),
+                          child: const Text('إعادة المحاولة'),
+                        ),
+                      ])
+                    else if (_loadingLog || _failedSummary == null)
                       const Row(children: <Widget>[
                         SizedBox(
                           width: 16,
@@ -1037,6 +1326,23 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
               ),
             ],
 
+            if (_noteMsg != null) ...<Widget>[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: C.warn.withValues(alpha: .10),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: C.warn.withValues(alpha: .45)),
+                ),
+                child: Text(
+                  _noteMsg!,
+                  style: const TextStyle(
+                      fontSize: 13, color: C.warn, height: 1.45),
+                ),
+              ),
+            ],
+
             if (_errorMsg != null) ...<Widget>[
               const SizedBox(height: 12),
               ErrorBanner(message: _errorMsg!),
@@ -1072,7 +1378,9 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
                         label: 'إعادة التشغيل',
                         icon: Icons.replay_rounded,
                         height: 44,
-                        onPressed: (_busyAction || _currentRun == null)
+                        onPressed: (_busyAction ||
+                                _currentRun == null ||
+                                _currentRun!.isActive)
                             ? null
                             : _rerun,
                       ),
@@ -1083,11 +1391,12 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
                     if (_currentRun != null && _currentRun!.isActive) ...<Widget>[
                       Expanded(
                         child: OButton(
-                          label: 'إيقاف',
+                          label: _cancelling ? 'جارٍ الإيقاف...' : 'إيقاف',
                           icon: Icons.stop_circle_outlined,
                           danger: true,
                           height: 44,
-                          onPressed: _busyAction ? null : _cancelRun,
+                          onPressed:
+                              (_busyAction || _cancelling) ? null : _cancelRun,
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -1098,7 +1407,9 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
                         icon: Icons.delete_outline_rounded,
                         danger: true,
                         height: 44,
-                        onPressed: (_busyAction || _currentRun == null)
+                        onPressed: (_busyAction ||
+                                _currentRun == null ||
+                                _currentRun!.isActive)
                             ? null
                             : _deleteRun,
                       ),
@@ -1141,7 +1452,7 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
                       if (i > 0) Container(height: 1, color: C.border),
                       Builder(builder: (_) {
                         final r = _runs[i];
-                        final rm = _runMeta(r);
+                        final rm = _runMeta(r, row: true);
                         final selected = _currentRun?.id == r.id;
                         final sha = r.headSha.length > 7
                             ? r.headSha.substring(0, 7)

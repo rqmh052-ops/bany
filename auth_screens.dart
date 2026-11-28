@@ -16,22 +16,57 @@ class AuthGate extends StatefulWidget {
   State<AuthGate> createState() => _AuthGateState();
 }
 
-class _AuthGateState extends State<AuthGate> {
+class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
   bool _checking = true;
+  bool _needsRetry = false; // يوجد توكن محفوظ لكن لا اتصال ولا بيانات محلية
   String? _token;
   GithubUser? _user;
+  Timer? _retryTimer;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    ConnectionMonitor.instance.restored.addListener(_onRestored);
     unawaited(_bootstrap());
   }
 
+  @override
+  void dispose() {
+    _retryTimer?.cancel();
+    ConnectionMonitor.instance.restored.removeListener(_onRestored);
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        !ConnectionMonitor.instance.online.value) {
+      unawaited(ConnectionMonitor.instance.probeNow());
+    }
+  }
+
+  void _onRestored() {
+    if (_needsRetry && mounted) unawaited(_bootstrap());
+  }
+
   Future<void> _bootstrap() async {
+    _retryTimer?.cancel();
+    if (mounted) {
+      setState(() {
+        _checking = true;
+        _needsRetry = false;
+      });
+    }
+    String? saved;
     try {
-      final saved = await NativeBridge.getToken();
-      if (saved != null && saved.isNotEmpty) {
+      saved = await NativeBridge.getToken();
+    } catch (_) {}
+    if (saved != null && saved.isNotEmpty) {
+      try {
         final user = await GithubService.instance.getCurrentUser(saved);
+        unawaited(LocalCache.write('user', user.toJson()));
         if (!mounted) return;
         setState(() {
           _token = saved;
@@ -39,11 +74,32 @@ class _AuthGateState extends State<AuthGate> {
           _checking = false;
         });
         return;
+      } on UnauthorizedException {
+        await NativeBridge.deleteToken();
+        await LocalCache.clearAll();
+      } catch (_) {
+        // لا اتصال: ندخل ببيانات الحساب المحفوظة محلياً بدل إظهار شاشة الدخول
+        final cached = await LocalCache.read('user');
+        if (!mounted) return;
+        if (cached is Map<String, dynamic>) {
+          setState(() {
+            _token = saved;
+            _user = GithubUser.fromJson(cached);
+            _checking = false;
+          });
+          return;
+        }
+        setState(() {
+          _token = null;
+          _user = null;
+          _checking = false;
+          _needsRetry = true;
+        });
+        _retryTimer = Timer(const Duration(seconds: 6), () {
+          if (mounted && _needsRetry) unawaited(_bootstrap());
+        });
+        return;
       }
-    } on UnauthorizedException {
-      await NativeBridge.deleteToken();
-    } catch (_) {
-      // عند انقطاع الشبكة نعرض شاشة الدخول
     }
     if (!mounted) return;
     setState(() {
@@ -54,6 +110,7 @@ class _AuthGateState extends State<AuthGate> {
   }
 
   void _onSignedIn(String token, GithubUser user) {
+    unawaited(LocalCache.write('user', user.toJson()));
     setState(() {
       _token = token;
       _user = user;
@@ -62,6 +119,7 @@ class _AuthGateState extends State<AuthGate> {
 
   Future<void> _onSignedOut() async {
     await NativeBridge.deleteToken();
+    await LocalCache.clearAll();
     if (!mounted) return;
     setState(() {
       _token = null;
@@ -75,6 +133,49 @@ class _AuthGateState extends State<AuthGate> {
       return const Scaffold(
         body: Center(
           child: CircularProgressIndicator(strokeWidth: 2.4, color: C.accent),
+        ),
+      );
+    }
+    if (_needsRetry) {
+      return Scaffold(
+        body: SafeArea(
+          child: Column(children: <Widget>[
+            const ConnectionBanner(),
+            Expanded(
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(28),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Image.memory(appLogoBytes,
+                          width: 90, height: 90, fit: BoxFit.contain),
+                      const SizedBox(height: 18),
+                      const Text(
+                        'تعذر الاتصال بالإنترنت',
+                        style: TextStyle(
+                            fontSize: 18, fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 8),
+                      const Text(
+                        'أنت مسجّل الدخول، سنكمل تلقائياً عند عودة الاتصال.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                            fontSize: 13.5, color: C.muted, height: 1.5),
+                      ),
+                      const SizedBox(height: 20),
+                      OButton(
+                        label: 'إعادة المحاولة',
+                        icon: Icons.refresh_rounded,
+                        height: 46,
+                        onPressed: _bootstrap,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ]),
         ),
       );
     }
@@ -281,6 +382,7 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
           widget.onSignedIn(token, user);
           return;
         case DevicePollStatus.pending:
+          if (_errorMsg != null) setState(() => _errorMsg = null);
           _scheduleNextPoll(gen);
           return;
         case DevicePollStatus.slowDown:
@@ -359,6 +461,7 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
                 title: kAppTitle,
                 onMenu: () => _scaffoldKey.currentState?.openEndDrawer(),
               ),
+              const ConnectionBanner(),
               Expanded(
                 child: _initializing
                     ? const Center(
@@ -378,19 +481,18 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: <Widget>[
                                   Center(
-                                    child: ClipOval(
-                                      child: Image.memory(
-                                        appLogoBytes,
-                                        width: 68,
-                                        height: 68,
-                                        fit: BoxFit.cover,
-                                        gaplessPlayback: true,
-                                      ),
+                                    child: Image.memory(
+                                      appLogoBytes,
+                                      width: 104,
+                                      height: 104,
+                                      fit: BoxFit.contain,
+                                      filterQuality: FilterQuality.high,
+                                      gaplessPlayback: true,
                                     ),
                                   ),
-                                  const SizedBox(height: 16),
+                                  const SizedBox(height: 14),
                                   const Text(
-                                    kAppTitle,
+                                    kStudioName,
                                     textAlign: TextAlign.center,
                                     style: TextStyle(
                                       fontSize: 21,

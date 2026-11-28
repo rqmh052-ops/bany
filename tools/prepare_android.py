@@ -86,12 +86,66 @@ def install_native_sources() -> None:
     shutil.copy2(source, target)
 
 
+def install_launcher_icon() -> None:
+    """يولّد أيقونة التطبيق (Bayan Studios) من app_icon.png: legacy + adaptive."""
+    src = ROOT / "app_icon.png"
+    if not src.exists():
+        print("warning: app_icon.png غير موجود، سيبقى الرمز الافتراضي")
+        return
+    try:
+        from PIL import Image
+    except ImportError:
+        print("warning: Pillow غير مثبّت، سيبقى الرمز الافتراضي")
+        return
+
+    res = ANDROID / "app" / "src" / "main" / "res"
+    logo = Image.open(src).convert("RGBA")
+    densities = {"mdpi": 1.0, "hdpi": 1.5, "xhdpi": 2.0, "xxhdpi": 3.0, "xxxhdpi": 4.0}
+    for name, ratio in densities.items():
+        folder = res / f"mipmap-{name}"
+        folder.mkdir(parents=True, exist_ok=True)
+        legacy = int(48 * ratio)
+        logo.resize((legacy, legacy), Image.LANCZOS).save(folder / "ic_launcher.png")
+        # الأيقونة الأمامية للـ adaptive: 108dp، والشعار داخل المنطقة الآمنة (~72dp)
+        canvas = int(108 * ratio)
+        inner = int(72 * ratio)
+        fg = Image.new("RGBA", (canvas, canvas), (0, 0, 0, 0))
+        small = logo.resize((inner, inner), Image.LANCZOS)
+        off = (canvas - inner) // 2
+        fg.paste(small, (off, off), small)
+        fg.save(folder / "ic_launcher_foreground.png")
+
+    anydpi = res / "mipmap-anydpi-v26"
+    anydpi.mkdir(parents=True, exist_ok=True)
+    xml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        '    <background android:drawable="@color/ic_launcher_background"/>\n'
+        '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n'
+        '</adaptive-icon>\n'
+    )
+    (anydpi / "ic_launcher.xml").write_text(xml, encoding="utf-8")
+    (anydpi / "ic_launcher_round.xml").write_text(xml, encoding="utf-8")
+
+    values = res / "values"
+    values.mkdir(parents=True, exist_ok=True)
+    (values / "ic_launcher_colors.xml").write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        "<resources>\n"
+        '    <color name="ic_launcher_background">#050B1E</color>\n'
+        "</resources>\n",
+        encoding="utf-8",
+    )
+    print("launcher icon generated")
+
+
 def main() -> None:
     if not ANDROID.exists():
         raise SystemExit("android directory is missing; run flutter create first")
     patch_app_build()
     patch_manifest()
     install_native_sources()
+    install_launcher_icon()
     print("bynBuild Android configuration prepared successfully.")
 
 

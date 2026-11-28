@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'config.dart';
@@ -41,9 +42,11 @@ class _HomeScreenState extends State<HomeScreen> {
   double _progress = 0;
   String _progressLabel = '';
   String? _errorMsg;
+  bool _cancelRequested = false;
 
   @override
   void dispose() {
+    if (_uploading) unawaited(NativeBridge.setKeepScreenOn(false));
     _projectNameCtrl.dispose();
     _cleanupTempZip();
     super.dispose();
@@ -58,6 +61,30 @@ class _HomeScreenState extends State<HomeScreen> {
       } catch (_) {}
       _tempCopiedZip = null;
     }
+  }
+
+  Future<void> _confirmLogout() async {
+    final ok = await confirmDialog(
+      context,
+      title: 'تسجيل الخروج',
+      message:
+          'هل تريد تسجيل الخروج من حسابك؟ ستحتاج إلى تسجيل الدخول مجدداً عبر GitHub للمتابعة.',
+      confirmLabel: 'تسجيل الخروج',
+      danger: true,
+    );
+    if (ok && mounted) await widget.onLogout();
+  }
+
+  Future<void> _confirmLeaveWhileUploading() async {
+    final ok = await confirmDialog(
+      context,
+      title: 'الرفع جارٍ',
+      message: 'يوجد رفع قيد التنفيذ. الخروج الآن قد يقطع الرفع. هل تريد الخروج؟',
+      confirmLabel: 'خروج',
+      cancelLabel: 'البقاء',
+      danger: true,
+    );
+    if (ok) await SystemNavigator.pop();
   }
 
   Future<void> _handleUnauthorized() async {
@@ -126,6 +153,8 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
+    _cancelRequested = false;
+    unawaited(NativeBridge.setKeepScreenOn(true));
     setState(() {
       _uploading = true;
       _progress = 0.02;
@@ -139,6 +168,7 @@ class _HomeScreenState extends State<HomeScreen> {
         zipPath: _zipPath!,
         newProjectName: _projectNameCtrl.text.trim(),
         isPrivate: _isPrivate,
+        shouldCancel: () => _cancelRequested,
         onProgress: (p, label) {
           if (!mounted) return;
           setState(() {
@@ -147,6 +177,7 @@ class _HomeScreenState extends State<HomeScreen> {
           });
         },
       );
+      unawaited(NativeBridge.setKeepScreenOn(false));
       if (!mounted) return;
       setState(() => _uploading = false);
       await Navigator.push<void>(
@@ -163,9 +194,18 @@ class _HomeScreenState extends State<HomeScreen> {
         )),
       );
     } on UnauthorizedException {
+      unawaited(NativeBridge.setKeepScreenOn(false));
       if (mounted) setState(() => _uploading = false);
       await _handleUnauthorized();
+    } on UploadCancelledException {
+      unawaited(NativeBridge.setKeepScreenOn(false));
+      if (!mounted) return;
+      setState(() {
+        _uploading = false;
+        _errorMsg = 'تم إلغاء الرفع. إذا أُنشئ المستودع فقد يبقى فارغاً على GitHub.';
+      });
     } catch (e) {
+      unawaited(NativeBridge.setKeepScreenOn(false));
       if (!mounted) return;
       setState(() {
         _uploading = false;
@@ -175,9 +215,21 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) => PopScope(
+        canPop: !_uploading,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) unawaited(_confirmLeaveWhileUploading());
+        },
+        child: _buildScaffold(context),
+      );
+
+  Widget _buildScaffold(BuildContext context) => Scaffold(
         key: _scaffoldKey,
-        endDrawer: AppDrawer(onProjects: _openProjects),
+        endDrawer: AppDrawer(
+          current: DrawerSection.home,
+          onHome: () {},
+          onProjects: _openProjects,
+        ),
         body: SafeArea(
           child: Column(
             children: <Widget>[
@@ -185,6 +237,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 title: kAppTitle,
                 onMenu: () => _scaffoldKey.currentState?.openEndDrawer(),
               ),
+              const ConnectionBanner(),
               Expanded(
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.all(16),
@@ -250,8 +303,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             height: 38,
                             fontSize: 13,
                             padding: const EdgeInsets.symmetric(horizontal: 10),
-                            onPressed:
-                                _uploading ? null : () => widget.onLogout(),
+                            onPressed: _uploading ? null : _confirmLogout,
                           ),
                         ]),
                       ),
@@ -395,6 +447,20 @@ class _HomeScreenState extends State<HomeScreen> {
                                   backgroundColor: C.border,
                                   color: C.accent,
                                 ),
+                              ),
+                              const SizedBox(height: 10),
+                              OButton(
+                                label: _cancelRequested
+                                    ? 'جارٍ الإلغاء...'
+                                    : 'إلغاء الرفع',
+                                icon: Icons.close_rounded,
+                                danger: true,
+                                height: 38,
+                                fontSize: 13,
+                                onPressed: _cancelRequested
+                                    ? null
+                                    : () => setState(
+                                        () => _cancelRequested = true),
                               ),
                             ],
                           ),

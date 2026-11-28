@@ -2,11 +2,18 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter/services.dart';
 
 import 'config.dart';
 
 // ───────── استثناءات GitHub ─────────
+class UploadCancelledException implements Exception {
+  const UploadCancelledException();
+  @override
+  String toString() => 'تم إلغاء الرفع';
+}
+
 class UnauthorizedException implements Exception {
   const UnauthorizedException();
   @override
@@ -26,6 +33,8 @@ class GithubApiException implements Exception {
   final String rawMessage;
   final int? retryAfterSeconds;
 
+  bool get isNetwork => statusCode == 0;
+
   bool get isTransient {
     if (statusCode == 429 || statusCode >= 500) return true;
     if (statusCode == 403) {
@@ -37,6 +46,96 @@ class GithubApiException implements Exception {
 
   @override
   String toString() => userMessage;
+}
+
+// ───────── مراقب الاتصال (يخفي التحذير تلقائياً عند عودة الشبكة) ─────────
+class ConnectionMonitor {
+  ConnectionMonitor._();
+  static final ConnectionMonitor instance = ConnectionMonitor._();
+
+  /// true = متصل أو غير معروف، false = انقطاع مؤكد
+  final ValueNotifier<bool> online = ValueNotifier<bool>(true);
+
+  /// يزداد في كل مرة يعود فيها الاتصال بعد انقطاع
+  final ValueNotifier<int> restored = ValueNotifier<int>(0);
+
+  /// true لثانيتين بعد عودة الاتصال لعرض رسالة «عاد الاتصال»
+  final ValueNotifier<bool> justRestored = ValueNotifier<bool>(false);
+
+  Timer? _probe;
+  Timer? _hideTimer;
+  bool _probing = false;
+
+  void reportFailure() {
+    if (online.value) {
+      online.value = false;
+      justRestored.value = false;
+    }
+    _probe ??= Timer.periodic(const Duration(seconds: 4), (_) => probeNow());
+  }
+
+  void reportSuccess() {
+    if (!online.value) _markRestored();
+  }
+
+  void _markRestored() {
+    _probe?.cancel();
+    _probe = null;
+    online.value = true;
+    restored.value++;
+    justRestored.value = true;
+    _hideTimer?.cancel();
+    _hideTimer = Timer(const Duration(seconds: 2), () {
+      justRestored.value = false;
+    });
+  }
+
+  /// فحص خفيف بالاتصال المباشر (لا يستهلك حد طلبات GitHub)
+  Future<void> probeNow() async {
+    if (_probing) return;
+    _probing = true;
+    try {
+      final s = await Socket.connect(
+        'api.github.com',
+        443,
+        timeout: const Duration(seconds: 4),
+      );
+      s.destroy();
+      if (!online.value) _markRestored();
+    } catch (_) {
+      // ما زال الاتصال منقطعاً
+    } finally {
+      _probing = false;
+    }
+  }
+}
+
+// ───────── تخزين محلي خفيف (يعمل بدون سيرفر) ─────────
+class LocalCache {
+  static Future<dynamic> read(String key) async {
+    try {
+      final raw = await NativeBridge.cacheGet(key);
+      if (raw == null || raw.isEmpty) return null;
+      return jsonDecode(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> write(String key, Object? value,
+      {int maxBytes = 600 * 1024}) async {
+    try {
+      final raw = jsonEncode(value);
+      if (raw.length > maxBytes) return;
+      await NativeBridge.cachePut(key, raw);
+    } catch (_) {}
+  }
+
+  static Future<void> clearAll() async {
+    try {
+      await NativeBridge.cacheClear();
+    } catch (_) {}
+  }
 }
 
 // ───────── النماذج ─────────
@@ -84,6 +183,18 @@ class GithubUser {
   final String login;
   final String name;
   final String avatarUrl;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'login': login,
+        'name': name,
+        'avatarUrl': avatarUrl,
+      };
+
+  factory GithubUser.fromJson(Map<String, dynamic> m) => GithubUser(
+        login: m['login']?.toString() ?? '',
+        name: m['name']?.toString() ?? '',
+        avatarUrl: m['avatarUrl']?.toString() ?? '',
+      );
 }
 
 class GithubRepo {
@@ -104,6 +215,30 @@ class GithubRepo {
   final String defaultBranch;
   final List<String> topics;
   final DateTime? updatedAt;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'owner': owner,
+        'name': name,
+        'fullName': fullName,
+        'isPrivate': isPrivate,
+        'defaultBranch': defaultBranch,
+        'topics': topics,
+        'updatedAt': updatedAt?.toIso8601String(),
+      };
+
+  factory GithubRepo.fromJson(Map<String, dynamic> m) => GithubRepo(
+        owner: m['owner']?.toString() ?? '',
+        name: m['name']?.toString() ?? '',
+        fullName: m['fullName']?.toString() ?? '',
+        isPrivate: m['isPrivate'] == true,
+        defaultBranch: m['defaultBranch']?.toString() ?? 'main',
+        topics: ((m['topics'] as List<dynamic>?) ?? const <dynamic>[])
+            .map((e) => e.toString())
+            .toList(),
+        updatedAt: m['updatedAt'] == null
+            ? null
+            : DateTime.tryParse(m['updatedAt'].toString()),
+      );
 }
 
 enum ProjectsFilterMode { all, appOnly }
@@ -202,6 +337,20 @@ class RepoTreeEntry {
 
   bool get isDir => type == 'tree';
   bool get isFile => type == 'blob';
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'p': path,
+        't': type,
+        's': sha,
+        'z': size,
+      };
+
+  factory RepoTreeEntry.fromJson(Map<String, dynamic> m) => RepoTreeEntry(
+        path: m['p']?.toString() ?? '',
+        type: m['t']?.toString() ?? 'blob',
+        sha: m['s']?.toString() ?? '',
+        size: (m['z'] as num?)?.toInt() ?? 0,
+      );
 }
 
 class RepoTreeResult {
@@ -332,6 +481,33 @@ class SavedApkResult {
 class NativeBridge {
   static const MethodChannel _ch = MethodChannel('bynbuild/native');
 
+  static Future<String?> cacheGet(String key) async {
+    try {
+      return await _ch.invokeMethod<String>('cacheGet', <String, dynamic>{'key': key});
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> cachePut(String key, String value) async {
+    try {
+      await _ch.invokeMethod<bool>(
+          'cachePut', <String, dynamic>{'key': key, 'value': value});
+    } catch (_) {}
+  }
+
+  static Future<void> cacheClear() async {
+    try {
+      await _ch.invokeMethod<bool>('cacheClear');
+    } catch (_) {}
+  }
+
+  static Future<void> setKeepScreenOn(bool on) async {
+    try {
+      await _ch.invokeMethod<bool>('keepScreenOn', <String, dynamic>{'on': on});
+    } catch (_) {}
+  }
+
   static Future<void> saveToken(String token) async {
     await _ch.invokeMethod<bool>('saveToken', <String, dynamic>{'token': token});
   }
@@ -370,7 +546,7 @@ class NativeBridge {
           ? ProjectsFilterMode.appOnly
           : ProjectsFilterMode.all;
     } catch (_) {
-      return ProjectsFilterMode.all;
+      return ProjectsFilterMode.appOnly;
     }
   }
 
@@ -489,8 +665,34 @@ class GithubService {
   static const int _blobConcurrency = 4;
   static const int kMaxUploadFileBytes = 100 * 1024 * 1024;
 
-  final HttpClient _http = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 30);
+  HttpClient _http = _newClient();
+
+  static HttpClient _newClient() => HttpClient()
+    ..connectionTimeout = const Duration(seconds: 20)
+    ..idleTimeout = const Duration(seconds: 8);
+
+  static final Object _retryZoneKey = Object();
+
+  final Map<String, String> _etags = <String, String>{};
+  final Map<String, dynamic> _etagBodies = <String, dynamic>{};
+
+  /// يستبدل العميل بعد انقطاع الشبكة حتى لا نعيد استخدام اتصالات ميتة.
+  void _resetClient() {
+    final old = _http;
+    _http = _newClient();
+    try {
+      old.close();
+    } catch (_) {}
+  }
+
+  GithubApiException _netFail(HttpClientRequest? req, String msg, String raw) {
+    try {
+      req?.abort();
+    } catch (_) {}
+    _resetClient();
+    ConnectionMonitor.instance.reportFailure();
+    return GithubApiException(0, msg, rawMessage: raw);
+  }
 
   Future<({int status, String body, HttpHeaders headers})> _send({
     required String method,
@@ -499,45 +701,48 @@ class GithubService {
     Object? jsonBody,
     bool followRedirects = true,
   }) async {
+    HttpClientRequest? req;
     try {
-      final req = await _http.openUrl(method, uri);
-      req.followRedirects = followRedirects;
-      req.headers.set(HttpHeaders.userAgentHeader, _userAgent);
+      final r =
+          await _http.openUrl(method, uri).timeout(const Duration(seconds: 25));
+      req = r;
+      r.followRedirects = followRedirects;
+      r.headers.set(HttpHeaders.userAgentHeader, _userAgent);
       if (headers != null) {
-        headers.forEach((k, v) => req.headers.set(k, v));
+        headers.forEach((k, v) => r.headers.set(k, v));
       }
+      var closeTimeout = 45;
       if (jsonBody != null) {
         final bytes = utf8.encode(jsonEncode(jsonBody));
-        req.headers
+        r.headers
             .set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
-        req.contentLength = bytes.length;
-        req.add(bytes);
+        r.contentLength = bytes.length;
+        r.add(bytes);
+        // نفترض سرعة رفع لا تقل عن ~20 ك.ب/ث حتى لا نقطع الملفات الكبيرة
+        closeTimeout = 45 + bytes.length ~/ 20000;
       }
-      final res = await req.close();
-      final rawBytes = await res.fold<List<int>>(
-        <int>[],
-        (acc, chunk) => acc..addAll(chunk),
-      );
+      final res = await r.close().timeout(Duration(seconds: closeTimeout));
+      final rawBytes = await res
+          .fold<List<int>>(
+            <int>[],
+            (acc, chunk) => acc..addAll(chunk),
+          )
+          .timeout(const Duration(seconds: 60));
       final text = utf8.decode(rawBytes, allowMalformed: true);
+      ConnectionMonitor.instance.reportSuccess();
       return (status: res.statusCode, body: text, headers: res.headers);
     } on SocketException {
-      throw const GithubApiException(
-        0,
-        'تعذر الاتصال بالإنترنت، تحقق من الشبكة وحاول مجدداً',
-        rawMessage: 'socket',
-      );
+      throw _netFail(
+          req, 'تعذر الاتصال بالإنترنت، تحقق من الشبكة وحاول مجدداً', 'socket');
     } on TimeoutException {
-      throw const GithubApiException(
-        0,
-        'انتهت مهلة الاتصال بخادم GitHub، حاول مجدداً',
-        rawMessage: 'timeout',
-      );
+      throw _netFail(
+          req, 'انتهت مهلة الاتصال بخادم GitHub، حاول مجدداً', 'timeout');
     } on HandshakeException {
-      throw const GithubApiException(
-        0,
-        'فشل الاتصال الآمن مع GitHub، تحقق من التاريخ والوقت أو الشبكة',
-        rawMessage: 'tls',
-      );
+      throw _netFail(req,
+          'فشل الاتصال الآمن مع GitHub، تحقق من التاريخ والوقت أو الشبكة', 'tls');
+    } on IOException {
+      throw _netFail(
+          req, 'انقطع الاتصال أثناء الطلب، حاول مجدداً', 'io');
     }
   }
 
@@ -614,17 +819,56 @@ class GithubService {
     required String method,
     required String path,
     Object? body,
+    bool etag = false,
   }) async {
+    // القراءات تُعاد تلقائياً عند الأخطاء المؤقتة (إلا داخل _withRetry لتفادي التضاعف)
+    if (method == 'GET' && Zone.current[_retryZoneKey] != true) {
+      return _withRetry(() => _apiJsonOnce(
+            token: token,
+            method: method,
+            path: path,
+            body: body,
+            etag: etag,
+          ));
+    }
+    return _apiJsonOnce(
+      token: token,
+      method: method,
+      path: path,
+      body: body,
+      etag: etag,
+    );
+  }
+
+  Future<dynamic> _apiJsonOnce({
+    required String token,
+    required String method,
+    required String path,
+    Object? body,
+    bool etag = false,
+  }) async {
+    final key = '${token.hashCode}|$path';
+    final useEtag = etag && method == 'GET';
+    final headers = <String, String>{
+      'Accept': 'application/vnd.github+json',
+      'Authorization': 'Bearer $token',
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+    if (useEtag) {
+      final t = _etags[key];
+      if (t != null && _etagBodies.containsKey(key)) {
+        headers['If-None-Match'] = t;
+      }
+    }
     final res = await _send(
       method: method,
       uri: Uri.parse('$_apiBase$path'),
-      headers: <String, String>{
-        'Accept': 'application/vnd.github+json',
-        'Authorization': 'Bearer $token',
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
+      headers: headers,
       jsonBody: body,
     );
+    if (res.status == 304 && useEtag && _etagBodies.containsKey(key)) {
+      return _etagBodies[key];
+    }
     if (res.status == 401) {
       throw const UnauthorizedException();
     }
@@ -638,15 +882,50 @@ class GithubService {
       );
     }
     if (res.body.trim().isEmpty) return null;
-    return jsonDecode(res.body);
+    final decoded = jsonDecode(res.body);
+    if (useEtag) {
+      final t = res.headers.value('etag');
+      if (t != null) {
+        if (_etagBodies.length > 150) {
+          _etagBodies.clear();
+          _etags.clear();
+        }
+        _etags[key] = t;
+        _etagBodies[key] = decoded;
+      }
+    }
+    return decoded;
   }
 
-  Future<T> _withRetry<T>(Future<T> Function() action) async {
+  Future<void> _waitOnline(Duration max) async {
+    final end = DateTime.now().add(max);
+    while (!ConnectionMonitor.instance.online.value &&
+        DateTime.now().isBefore(end)) {
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+  }
+
+  /// patient: عند انقطاع الشبكة ننتظر عودتها (حتى ~5 دقائق) بدل الفشل الفوري، لعمليات الرفع.
+  Future<T> _withRetry<T>(
+    Future<T> Function() action, {
+    bool patient = false,
+  }) async {
     const delays = <int>[1, 2, 4];
+    var netWaits = 0;
     for (var attempt = 0; ; attempt++) {
       try {
-        return await action();
+        return await runZoned<Future<T>>(
+          action,
+          zoneValues: <Object?, Object?>{_retryZoneKey: true},
+        );
       } on GithubApiException catch (e) {
+        if (patient && e.statusCode == 0 && netWaits < 20) {
+          netWaits++;
+          await _waitOnline(const Duration(seconds: 15));
+          attempt--;
+          continue;
+        }
         final retryable = e.isTransient || e.statusCode == 0;
         if (!retryable || attempt >= delays.length) rethrow;
         final waitSec = e.retryAfterSeconds ?? delays[attempt];
@@ -839,7 +1118,7 @@ class GithubService {
     List<int> bytes,
   ) async {
     final b64 = base64Encode(bytes);
-    final blob = await _withRetry(() async {
+    final blob = await _withRetry(patient: true, () async {
       return await _apiJson(
         token: token,
         method: 'POST',
@@ -901,7 +1180,7 @@ class GithubService {
 
     final encodedBranch = _encodeBranch(branch);
     for (var conflictTry = 0; conflictTry < 2; conflictTry++) {
-      final refData = await _withRetry(() async {
+      final refData = await _withRetry(patient: true, () async {
         return await _apiJson(
           token: token,
           method: 'GET',
@@ -910,7 +1189,7 @@ class GithubService {
       });
       final headSha = (refData['object'] as Map<String, dynamic>)['sha'].toString();
 
-      final commitData = await _withRetry(() async {
+      final commitData = await _withRetry(patient: true, () async {
         return await _apiJson(
           token: token,
           method: 'GET',
@@ -919,7 +1198,7 @@ class GithubService {
       });
       final baseTreeSha = (commitData['tree'] as Map<String, dynamic>)['sha'].toString();
 
-      final treeData = await _withRetry(() async {
+      final treeData = await _withRetry(patient: true, () async {
         return await _apiJson(
           token: token,
           method: 'POST',
@@ -932,7 +1211,7 @@ class GithubService {
       });
       final newTreeSha = treeData['sha'].toString();
 
-      final newCommit = await _withRetry(() async {
+      final newCommit = await _withRetry(patient: true, () async {
         return await _apiJson(
           token: token,
           method: 'POST',
@@ -947,7 +1226,7 @@ class GithubService {
       final newCommitSha = newCommit['sha'].toString();
 
       try {
-        await _withRetry(() async {
+        await _withRetry(patient: true, () async {
           await _apiJson(
             token: token,
             method: 'PATCH',
@@ -983,6 +1262,7 @@ class GithubService {
     String? newProjectName,
     bool isPrivate = true,
     required void Function(double progress, String label) onProgress,
+    bool Function()? shouldCancel,
   }) async {
     onProgress(0.05, 'جارٍ فك ضغط ملف ZIP محلياً...');
     final extracted = await NativeBridge.extractZip(zipPath);
@@ -1020,7 +1300,7 @@ class GithubService {
       Map<String, dynamic>? refData;
       for (var attempt = 0; attempt < (isNew ? 6 : 1); attempt++) {
         try {
-          refData = await _withRetry(() async {
+          refData = await _withRetry(patient: true, () async {
             return await _apiJson(
               token: token,
               method: 'GET',
@@ -1041,7 +1321,7 @@ class GithubService {
       final headCommitSha =
           (refData!['object'] as Map<String, dynamic>)['sha'].toString();
 
-      final commitData = await _withRetry(() async {
+      final commitData = await _withRetry(patient: true, () async {
         return await _apiJson(
           token: token,
           method: 'GET',
@@ -1062,6 +1342,11 @@ class GithubService {
       Future<void> worker() async {
         while (true) {
           if (firstError != null) return;
+          if (shouldCancel?.call() == true) {
+            firstError ??= const UploadCancelledException();
+            firstStack ??= StackTrace.current;
+            return;
+          }
           final idx = nextIndex++;
           if (idx >= total) return;
           final file = extracted.files[idx];
@@ -1093,8 +1378,9 @@ class GithubService {
         Error.throwWithStackTrace(firstError!, firstStack!);
       }
 
+      if (shouldCancel?.call() == true) throw const UploadCancelledException();
       onProgress(0.90, 'جارٍ إنشاء شجرة الملفات...');
-      final treeData = await _withRetry(() async {
+      final treeData = await _withRetry(patient: true, () async {
         return await _apiJson(
           token: token,
           method: 'POST',
@@ -1108,7 +1394,7 @@ class GithubService {
       final newTreeSha = treeData['sha'].toString();
 
       onProgress(0.95, 'جارٍ حفظ التعديلات...');
-      final newCommit = await _withRetry(() async {
+      final newCommit = await _withRetry(patient: true, () async {
         return await _apiJson(
           token: token,
           method: 'POST',
@@ -1123,7 +1409,7 @@ class GithubService {
       final newCommitSha = newCommit['sha'].toString();
 
       onProgress(0.98, 'جارٍ تحديث الفرع ($branch)...');
-      await _withRetry(() async {
+      await _withRetry(patient: true, () async {
         await _apiJson(
           token: token,
           method: 'PATCH',
@@ -1263,6 +1549,7 @@ class GithubService {
       token: token,
       method: 'GET',
       path: '/repos/$owner/$repo/actions/runs?${params.join('&')}',
+      etag: true,
     ) as Map<String, dynamic>;
     final runs = (data['workflow_runs'] as List<dynamic>?) ?? const <dynamic>[];
     return runs
@@ -1297,6 +1584,7 @@ class GithubService {
       token: token,
       method: 'GET',
       path: '/repos/$owner/$repo/actions/runs/$runId',
+      etag: true,
     ) as Map<String, dynamic>;
     return _parseRun(data);
   }
@@ -1311,6 +1599,7 @@ class GithubService {
       token: token,
       method: 'GET',
       path: '/repos/$owner/$repo/actions/runs/$runId/jobs',
+      etag: true,
     ) as Map<String, dynamic>;
     final rawJobs = (data['jobs'] as List<dynamic>?) ?? const <dynamic>[];
     final out = <WorkflowJobInfo>[];
@@ -1505,6 +1794,19 @@ class GithubService {
     );
   }
 
+  Future<void> forceCancelWorkflowRun(
+    String token,
+    String owner,
+    String repo,
+    int runId,
+  ) async {
+    await _apiJson(
+      token: token,
+      method: 'POST',
+      path: '/repos/$owner/$repo/actions/runs/$runId/force-cancel',
+    );
+  }
+
   Future<void> deleteWorkflowRun(
     String token,
     String owner,
@@ -1569,16 +1871,20 @@ class GithubService {
     int artifactId, {
     void Function(double progress)? onProgress,
   }) async {
-    final initialReq = await _http.openUrl(
-      'GET',
-      Uri.parse('$_apiBase/repos/$owner/$repo/actions/artifacts/$artifactId/zip'),
-    );
+    final initialReq = await _http
+        .openUrl(
+          'GET',
+          Uri.parse(
+              '$_apiBase/repos/$owner/$repo/actions/artifacts/$artifactId/zip'),
+        )
+        .timeout(const Duration(seconds: 25));
     initialReq.followRedirects = false;
     initialReq.headers.set(HttpHeaders.userAgentHeader, _userAgent);
     initialReq.headers.set('Accept', 'application/vnd.github+json');
     initialReq.headers.set('Authorization', 'Bearer $token');
     initialReq.headers.set('X-GitHub-Api-Version', '2022-11-28');
-    final initialRes = await initialReq.close();
+    final initialRes =
+        await initialReq.close().timeout(const Duration(seconds: 45));
 
     if (initialRes.statusCode == 401) {
       await initialRes.drain<void>();
@@ -1595,10 +1901,12 @@ class GithubService {
       if (loc == null || loc.isEmpty) {
         throw const GithubApiException(502, 'تعذر الحصول على رابط تنزيل الحزمة');
       }
-      final dlReq = await _http.openUrl('GET', Uri.parse(loc));
+      final dlReq = await _http
+          .openUrl('GET', Uri.parse(loc))
+          .timeout(const Duration(seconds: 25));
       dlReq.followRedirects = true;
       dlReq.headers.set(HttpHeaders.userAgentHeader, _userAgent);
-      streamRes = await dlReq.close();
+      streamRes = await dlReq.close().timeout(const Duration(seconds: 45));
     }
 
     if (streamRes.statusCode < 200 || streamRes.statusCode >= 300) {
@@ -1624,7 +1932,8 @@ class GithubService {
     final total = streamRes.contentLength;
     var received = 0;
     try {
-      await for (final chunk in streamRes) {
+      await for (final chunk
+          in streamRes.timeout(const Duration(seconds: 40))) {
         sink.add(chunk);
         received += chunk.length;
         if (total > 0 && onProgress != null) {

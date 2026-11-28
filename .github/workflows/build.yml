@@ -57,6 +57,9 @@ jobs:
               - test/**
           EOF
 
+      - name: Install Pillow (launcher icon)
+        run: python -m pip install pillow
+
       - name: Configure Android
         run: python tools/prepare_android.py
 

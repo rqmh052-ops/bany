@@ -62,6 +62,7 @@ final OutlineInputBorder obFocus =
 // هوية التطبيق الجديدة
 const String kAppTitle = 'bynBuild';
 const String kDrawerBrand = 'bynBuild';
+const String kStudioName = 'Bayan Studios';
 
 // روابط وقنوات Bynux وبيان تبقى حرفياً كما هي دون أي تغيير
 const String youtubeUrl = 'https://youtube.com/channel/UC4Ox1C-_DWCbIeiWJ_6rV9Q';
@@ -222,7 +223,7 @@ class Header extends StatelessWidget {
               child: IconButton(
                 tooltip: 'رجوع',
                 color: C.text,
-                onPressed: onBack ?? () => Navigator.pop(context),
+                onPressed: onBack ?? () => Navigator.maybePop(context),
                 icon: const Icon(Icons.arrow_back),
               ),
             ),
@@ -581,9 +582,131 @@ class ErrorBanner extends StatelessWidget {
       );
 }
 
+// ───────── شريط حالة الاتصال (يختفي تلقائياً عند عودة الشبكة) ─────────
+class ConnectionBanner extends StatelessWidget {
+  const ConnectionBanner({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final m = ConnectionMonitor.instance;
+    return ValueListenableBuilder<bool>(
+      valueListenable: m.online,
+      builder: (_, online, __) => ValueListenableBuilder<bool>(
+        valueListenable: m.justRestored,
+        builder: (_, restored, __) {
+          final show = !online || restored;
+          final color = online ? C.ok : C.warn;
+          return AnimatedSize(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+            alignment: Alignment.topCenter,
+            child: !show
+                ? const SizedBox(width: double.infinity)
+                : Container(
+                    width: double.infinity,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                    color: color.withValues(alpha: .12),
+                    child: Row(children: <Widget>[
+                      if (online)
+                        Icon(Icons.check_circle_rounded, size: 16, color: color)
+                      else
+                        SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                              strokeWidth: 2, color: color),
+                        ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          online
+                              ? 'عاد الاتصال بالإنترنت'
+                              : 'لا يوجد اتصال بالإنترنت، نعيد المحاولة تلقائياً...',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: color,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      if (!online)
+                        InkWell(
+                          onTap: m.probeNow,
+                          borderRadius: BorderRadius.circular(6),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 2),
+                            child: Text(
+                              'إعادة المحاولة',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: color,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ]),
+                  ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// نافذة تأكيد موحّدة. ترجع true عند الموافقة.
+Future<bool> confirmDialog(
+  BuildContext context, {
+  required String title,
+  required String message,
+  String confirmLabel = 'تأكيد',
+  String cancelLabel = 'إلغاء',
+  bool danger = false,
+}) async {
+  final res = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      backgroundColor: C.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: const BorderSide(color: C.borderHi),
+      ),
+      title: Text(title,
+          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+      content: Text(message,
+          style: const TextStyle(fontSize: 14, color: C.muted, height: 1.5)),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: Text(cancelLabel),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          style: TextButton.styleFrom(
+              foregroundColor: danger ? C.error : C.accent),
+          child: Text(confirmLabel),
+        ),
+      ],
+    ),
+  );
+  return res == true;
+}
+
+enum DrawerSection { home, projects }
+
 // ───────── القائمة الجانبية ─────────
 class AppDrawer extends StatelessWidget {
-  const AppDrawer({super.key, this.onProjects});
+  const AppDrawer({
+    super.key,
+    this.current = DrawerSection.home,
+    this.onHome,
+    this.onProjects,
+  });
+
+  final DrawerSection current;
+  final VoidCallback? onHome;
   final VoidCallback? onProjects;
 
   Widget _link(IconData icon, String label, String url) => Expanded(
@@ -597,27 +720,43 @@ class AppDrawer extends StatelessWidget {
         ),
       );
 
-  Widget _navItem(IconData icon, String label, VoidCallback onTap) => Material(
-        color: C.accent.withValues(alpha: .12),
+  Widget _navItem(
+    IconData icon,
+    String label,
+    VoidCallback onTap, {
+    required bool active,
+  }) =>
+      Material(
+        color: active ? C.accent.withValues(alpha: .14) : Colors.transparent,
         borderRadius: BorderRadius.circular(10),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: onTap,
-          child: SizedBox(
+          child: Container(
             height: 48,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: active ? C.accent.withValues(alpha: .45) : Colors.transparent,
+              ),
+            ),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12),
               child: Row(children: <Widget>[
-                Icon(icon, color: C.accent, size: 21),
+                Icon(icon, color: active ? C.accent : C.muted, size: 21),
                 const SizedBox(width: 12),
-                Text(
-                  label,
-                  style: const TextStyle(
-                    color: C.accent,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
+                Expanded(
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      color: active ? C.accent : C.text,
+                      fontSize: 15,
+                      fontWeight: active ? FontWeight.w800 : FontWeight.w600,
+                    ),
                   ),
                 ),
+                if (active)
+                  const Icon(Icons.circle, color: C.accent, size: 8),
               ]),
             ),
           ),
@@ -772,16 +911,36 @@ class AppDrawer extends StatelessWidget {
                         ),
                       ),
                     ),
-                    if (onProjects != null) ...<Widget>[
-                      _navItem(Icons.folder_outlined, 'مشاريعي', () {
-                        Navigator.pop(context);
-                        onProjects!();
-                      }),
+                    if (onHome != null || onProjects != null) ...<Widget>[
+                      if (onHome != null)
+                        _navItem(
+                          Icons.home_rounded,
+                          'القائمة الرئيسية',
+                          () {
+                            Navigator.pop(context);
+                            if (current != DrawerSection.home) onHome!();
+                          },
+                          active: current == DrawerSection.home,
+                        ),
+                      if (onHome != null && onProjects != null)
+                        const SizedBox(height: 6),
+                      if (onProjects != null)
+                        _navItem(
+                          Icons.folder_outlined,
+                          'مشاريعي',
+                          () {
+                            Navigator.pop(context);
+                            if (current != DrawerSection.projects) {
+                              onProjects!();
+                            }
+                          },
+                          active: current == DrawerSection.projects,
+                        ),
                       const SizedBox(height: 14),
                     ],
                     _languagePanel(current),
                     const SizedBox(height: 20),
-                    // بطاقة قناة التحديثات تبقى كما هي حرفياً دون تغيير
+                    // بطاقة قناة التحديثات (الاسم والصورة محدّثان، والرابط كما هو)
                     Container(
                       padding: const EdgeInsets.all(14),
                       decoration: boxDeco(C.bg),
@@ -789,14 +948,13 @@ class AppDrawer extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: <Widget>[
                           Row(children: <Widget>[
-                            ClipOval(
-                              child: Image.memory(
-                                appLogoBytes,
-                                width: 52,
-                                height: 52,
-                                fit: BoxFit.cover,
-                                gaplessPlayback: true,
-                              ),
+                            Image.memory(
+                              appLogoBytes,
+                              width: 56,
+                              height: 56,
+                              fit: BoxFit.contain,
+                              filterQuality: FilterQuality.high,
+                              gaplessPlayback: true,
                             ),
                             const SizedBox(width: 12),
                             const Expanded(
@@ -804,7 +962,7 @@ class AppDrawer extends StatelessWidget {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: <Widget>[
                                   Text(
-                                    'Bynux',
+                                    kStudioName,
                                     style: TextStyle(
                                       fontSize: 18,
                                       fontWeight: FontWeight.w600,

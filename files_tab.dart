@@ -17,12 +17,14 @@ class FilesTab extends StatefulWidget {
     required this.repo,
     required this.onUnauthorized,
     required this.onZipUploaded,
+    this.active = true,
   });
 
   final String token;
   final GithubRepo repo;
   final Future<void> Function() onUnauthorized;
   final void Function(UploadResult result) onZipUploaded;
+  final bool active;
 
   @override
   State<FilesTab> createState() => _FilesTabState();
@@ -35,6 +37,10 @@ class _FilesTabState extends State<FilesTab> {
   String? _error;
   List<RepoTreeEntry> _allEntries = const <RepoTreeEntry>[];
   String _currentDir = ''; // '' = الجذر
+  _SortMode _sort = _SortMode.name;
+  final TextEditingController _searchCtrl = TextEditingController();
+  String get _query => _searchCtrl.text.trim().toLowerCase();
+  String get _cacheKey => 'tree:${widget.repo.owner}/${widget.repo.name}';
 
   // شريط تقدم رفع ZIP فوق المشروع
   bool _uploadingZip = false;
@@ -44,7 +50,38 @@ class _FilesTabState extends State<FilesTab> {
   @override
   void initState() {
     super.initState();
-    unawaited(_loadTree());
+    ConnectionMonitor.instance.restored.addListener(_onRestored);
+    unawaited(_init());
+  }
+
+  @override
+  void dispose() {
+    ConnectionMonitor.instance.restored.removeListener(_onRestored);
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  void _onRestored() {
+    if (mounted && !_busy && !_uploadingZip) unawaited(_loadTree());
+  }
+
+  Future<void> _init() async {
+    // عرض فوري من التخزين المحلي ثم تحديث هادئ
+    final cached = await LocalCache.read(_cacheKey);
+    if (cached is Map<String, dynamic> && mounted) {
+      final list = ((cached['e'] as List<dynamic>?) ?? const <dynamic>[])
+          .whereType<Map<String, dynamic>>()
+          .map(RepoTreeEntry.fromJson)
+          .toList();
+      if (list.isNotEmpty) {
+        setState(() {
+          _allEntries = list;
+          _truncated = cached['t'] == true;
+          _loading = false;
+        });
+      }
+    }
+    await _loadTree();
   }
 
   Future<void> _on401() async {
@@ -53,8 +90,9 @@ class _FilesTabState extends State<FilesTab> {
   }
 
   Future<void> _loadTree() async {
+    final hadData = _allEntries.isNotEmpty;
     setState(() {
-      _loading = true;
+      _loading = !hadData;
       _error = null;
     });
     try {
@@ -77,13 +115,22 @@ class _FilesTabState extends State<FilesTab> {
           if (!exists) _currentDir = '';
         }
       });
+      unawaited(LocalCache.write(
+        _cacheKey,
+        <String, dynamic>{
+          't': res.truncated,
+          'e': res.entries.map((e) => e.toJson()).toList(),
+        },
+        maxBytes: 500 * 1024,
+      ));
     } on UnauthorizedException {
       await _on401();
     } catch (e) {
       if (!mounted) return;
+      final net = e is GithubApiException && e.isNetwork;
       setState(() {
         _loading = false;
-        _error = e.toString();
+        if (!(hadData && net)) _error = e.toString();
       });
     }
   }
@@ -117,8 +164,92 @@ class _FilesTabState extends State<FilesTab> {
 
     final dirList = dirs.values.toList()
       ..sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
-    files.sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
+    int byName(RepoTreeEntry a, RepoTreeEntry b) =>
+        a.path.toLowerCase().compareTo(b.path.toLowerCase());
+    switch (_sort) {
+      case _SortMode.name:
+        files.sort(byName);
+        break;
+      case _SortMode.size:
+        files.sort((a, b) {
+          final c = b.size.compareTo(a.size);
+          return c != 0 ? c : byName(a, b);
+        });
+        break;
+      case _SortMode.type:
+        files.sort((a, b) {
+          final c = _ext(a.path).compareTo(_ext(b.path));
+          return c != 0 ? c : byName(a, b);
+        });
+        break;
+    }
     return <RepoTreeEntry>[...dirList, ...files];
+  }
+
+  String _ext(String path) {
+    final n = path.split('/').last;
+    final i = n.lastIndexOf('.');
+    return i <= 0 ? '' : n.substring(i + 1).toLowerCase();
+  }
+
+  /// نتائج البحث: كل الملفات والمجلدات المطابقة في المشروع كله
+  List<RepoTreeEntry> _searchResults() {
+    final q = _query;
+    final out = _allEntries
+        .where((e) => e.path.toLowerCase().contains(q))
+        .toList()
+      ..sort((a, b) {
+        if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+        return a.path.toLowerCase().compareTo(b.path.toLowerCase());
+      });
+    return out.length > 300 ? out.sublist(0, 300) : out;
+  }
+
+  int _childCount(String dirPath) {
+    final prefix = '$dirPath/';
+    var n = 0;
+    for (final e in _allEntries) {
+      if (e.isFile && e.path.startsWith(prefix)) n++;
+    }
+    return n;
+  }
+
+  Color _colorFor(RepoTreeEntry e) {
+    if (e.isDir) return C.warn;
+    switch (_ext(e.path)) {
+      case 'dart':
+      case 'kt':
+      case 'java':
+      case 'py':
+      case 'js':
+      case 'ts':
+      case 'cpp':
+      case 'c':
+      case 'swift':
+      case 'go':
+      case 'rs':
+        return C.accent;
+      case 'yml':
+      case 'yaml':
+      case 'json':
+      case 'xml':
+      case 'gradle':
+      case 'toml':
+      case 'properties':
+        return C.cyan;
+      case 'png':
+      case 'jpg':
+      case 'jpeg':
+      case 'gif':
+      case 'webp':
+      case 'svg':
+        return C.ok;
+      case 'md':
+      case 'txt':
+        return C.muted;
+      default:
+        return C.dim;
+    }
   }
 
   IconData _iconFor(RepoTreeEntry e) {
@@ -153,6 +284,9 @@ class _FilesTabState extends State<FilesTab> {
     }
     return Icons.insert_drive_file_outlined;
   }
+
+  void _snack(String m) => ScaffoldMessenger.of(context)
+      .showSnackBar(SnackBar(content: Text(m)));
 
   String _baseName(String path) => path.split('/').last;
 
@@ -446,6 +580,10 @@ class _FilesTabState extends State<FilesTab> {
     final newPath =
         idx < 0 ? newName : '${entry.path.substring(0, idx)}/$newName';
 
+    if (entry.isDir && _truncated) {
+      _snack('المشروع كبير ولم تُحمَّل كل ملفاته، لا يمكن إعادة تسمية مجلد بأمان.');
+      return;
+    }
     final changes = <String, Object?>{};
     if (entry.isFile) {
       changes[newPath] = ExistingBlobRef(entry.sha);
@@ -509,6 +647,10 @@ class _FilesTabState extends State<FilesTab> {
       ),
     );
     if (confirm != true || !mounted) return;
+    if (entry.isDir && _truncated) {
+      _snack('المشروع كبير ولم تُحمَّل كل ملفاته، لا يمكن حذف مجلد بأمان من هنا.');
+      return;
+    }
 
     final changes = <String, Object?>{};
     if (entry.isFile) {
@@ -646,6 +788,168 @@ class _FilesTabState extends State<FilesTab> {
         ),
       );
 
+  Widget _row(RepoTreeEntry e, bool disabled, {bool showPath = false}) {
+    final name = _baseName(e.path);
+    final color = _colorFor(e);
+    final ext = _ext(e.path);
+    String sub;
+    if (showPath) {
+      sub = e.path;
+    } else if (e.isDir) {
+      final n = _childCount(e.path);
+      sub = n == 0 ? 'مجلد' : '$n ملف';
+    } else {
+      final parts = <String>[
+        if (ext.isNotEmpty) ext.toUpperCase(),
+        if (e.size > 0) formatBytes(e.size),
+      ];
+      sub = parts.join(' • ');
+    }
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: disabled
+            ? null
+            : () {
+                if (e.isDir) {
+                  setState(() {
+                    _currentDir = e.path;
+                    _searchCtrl.clear();
+                  });
+                } else {
+                  unawaited(_openFile(e, readOnly: false));
+                }
+              },
+        onLongPress: disabled ? null : () => _showEntryMenu(e),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+          decoration: boxDeco(C.surface),
+          child: Row(children: <Widget>[
+            Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: color.withValues(alpha: .13),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(_iconFor(e), size: 21, color: color),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    name,
+                    textDirection: TextDirection.ltr,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        fontSize: 14.5, fontWeight: FontWeight.w700),
+                  ),
+                  if (sub.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(
+                        sub,
+                        textDirection: TextDirection.ltr,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11.5, color: C.dim),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            if (e.isDir)
+              const Icon(Icons.chevron_left_rounded, size: 20, color: C.muted)
+            else
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.more_vert, size: 19, color: C.muted),
+                onPressed: disabled ? null : () => _showEntryMenu(e),
+              ),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _searchBar() => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+        child: Row(children: <Widget>[
+          Expanded(
+            child: TextField(
+              controller: _searchCtrl,
+              onChanged: (_) => setState(() {}),
+              textDirection: TextDirection.ltr,
+              contextMenuBuilder: arContextMenu,
+              decoration: InputDecoration(
+                hintText: 'ابحث عن ملف أو مجلد...',
+                hintStyle: const TextStyle(color: C.dim, fontSize: 13.5),
+                prefixIcon:
+                    const Icon(Icons.search_rounded, color: C.muted, size: 20),
+                suffixIcon: _searchCtrl.text.isNotEmpty
+                    ? IconButton(
+                        icon: const Icon(Icons.close_rounded,
+                            color: C.muted, size: 18),
+                        onPressed: () => setState(_searchCtrl.clear),
+                      )
+                    : null,
+                isDense: true,
+                filled: true,
+                fillColor: C.surface,
+                border: ob,
+                enabledBorder: ob,
+                focusedBorder: obFocus,
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          PopupMenuButton<_SortMode>(
+            tooltip: 'ترتيب',
+            color: C.surface,
+            icon: const Icon(Icons.sort_rounded, color: C.text),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: const BorderSide(color: C.borderHi),
+            ),
+            onSelected: (m) => setState(() => _sort = m),
+            itemBuilder: (_) => <PopupMenuEntry<_SortMode>>[
+              for (final m in _SortMode.values)
+                PopupMenuItem<_SortMode>(
+                  value: m,
+                  child: Row(children: <Widget>[
+                    Icon(
+                      _sort == m
+                          ? Icons.check_circle_rounded
+                          : Icons.radio_button_unchecked_rounded,
+                      size: 18,
+                      color: _sort == m ? C.accent : C.muted,
+                    ),
+                    const SizedBox(width: 10),
+                    Text(m.label, style: const TextStyle(fontSize: 14)),
+                  ]),
+                ),
+            ],
+          ),
+        ]),
+      );
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+        canPop: !widget.active || _currentDir.isEmpty,
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop) return;
+          // زر الرجوع يصعد مجلداً واحداً بدل الخروج من المشروع
+          final i = _currentDir.lastIndexOf('/');
+          setState(
+              () => _currentDir = i < 0 ? '' : _currentDir.substring(0, i));
+        },
+        child: _buildBody(context),
+      );
+
   Widget _breadcrumb() {
     final segments =
         _currentDir.isEmpty ? const <String>[] : _currentDir.split('/');
@@ -718,9 +1022,9 @@ class _FilesTabState extends State<FilesTab> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final items = _currentLevelItems();
+  Widget _buildBody(BuildContext context) {
+    final searching = _query.isNotEmpty;
+    final items = searching ? _searchResults() : _currentLevelItems();
     final disabled = _busy || _uploadingZip;
 
     return Column(
@@ -792,7 +1096,8 @@ class _FilesTabState extends State<FilesTab> {
             backgroundColor: C.border,
             color: C.accent,
           ),
-        _breadcrumb(),
+        _searchBar(),
+        if (!searching) _breadcrumb(),
         if (_truncated)
           Container(
             width: double.infinity,
@@ -852,68 +1157,21 @@ class _FilesTabState extends State<FilesTab> {
                           itemCount: items.length,
                           separatorBuilder: (_, __) =>
                               const SizedBox(height: 8),
-                          itemBuilder: (_, i) {
-                            final e = items[i];
-                            final name = _baseName(e.path);
-                            return Material(
-                              color: Colors.transparent,
-                              child: InkWell(
-                                borderRadius: BorderRadius.circular(12),
-                                onTap: disabled
-                                    ? null
-                                    : () {
-                                        if (e.isDir) {
-                                          setState(() => _currentDir = e.path);
-                                        } else {
-                                          unawaited(
-                                              _openFile(e, readOnly: false));
-                                        }
-                                      },
-                                onLongPress:
-                                    disabled ? null : () => _showEntryMenu(e),
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 12, vertical: 12),
-                                  decoration: boxDeco(C.surface),
-                                  child: Row(children: <Widget>[
-                                    Icon(
-                                      _iconFor(e),
-                                      size: 21,
-                                      color: e.isDir ? C.warn : C.accent,
-                                    ),
-                                    const SizedBox(width: 12),
-                                    Expanded(
-                                      child: Text(
-                                        name,
-                                        textDirection: TextDirection.ltr,
-                                        textAlign: TextAlign.right,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontSize: 14.5,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                    ),
-                                    if (e.isFile && e.size > 0) ...<Widget>[
-                                      const SizedBox(width: 8),
-                                      Text(
-                                        formatBytes(e.size),
-                                        style: const TextStyle(
-                                            fontSize: 11.5, color: C.dim),
-                                      ),
-                                    ],
-                                    if (e.isDir)
-                                      const Icon(Icons.chevron_left_rounded,
-                                          size: 20, color: C.muted),
-                                  ]),
-                                ),
-                              ),
-                            );
-                          },
+                          itemBuilder: (_, i) =>
+                              _row(items[i], disabled, showPath: searching),
                         ),
                 ),
         ),
       ],
     );
   }
+}
+
+enum _SortMode {
+  name('الاسم'),
+  size('الحجم'),
+  type('النوع');
+
+  const _SortMode(this.label);
+  final String label;
 }
