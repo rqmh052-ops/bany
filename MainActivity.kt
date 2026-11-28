@@ -52,6 +52,13 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        installReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Throwable) {
+            }
+        }
+        installReceiver = null
         nativeChannel?.setMethodCallHandler(null)
         nativeChannel = null
         ioExecutor.shutdown()
@@ -353,17 +360,6 @@ class MainActivity : FlutterActivity() {
             val pending = PendingIntent.getBroadcast(this, sessionId, intent, flags)
             session.commit(pending.intentSender)
         }
-    }
-
-    override fun onDestroy() {
-        installReceiver?.let {
-            try {
-                unregisterReceiver(it)
-            } catch (_: Throwable) {
-            }
-        }
-        installReceiver = null
-        super.onDestroy()
     }
 
     companion object {
