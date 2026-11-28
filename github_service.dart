@@ -477,9 +477,94 @@ class SavedApkResult {
   final String displayPath;
 }
 
+class ApkFileInfo {
+  const ApkFileInfo({
+    required this.path,
+    required this.fileName,
+    required this.size,
+  });
+
+  final String path;
+  final String fileName;
+  final int size;
+}
+
 // ───────── الجسر الأصلي مع أندرويد ─────────
 class NativeBridge {
   static const MethodChannel _ch = MethodChannel('bynbuild/native');
+
+  static void Function(String status, String message)? _installListener;
+  static bool _handlerReady = false;
+
+  /// يستمع لنتيجة التثبيت القادمة من نظام أندرويد (pending / success / cancelled / failure).
+  static void setInstallListener(
+      void Function(String status, String message)? listener) {
+    _installListener = listener;
+    if (_handlerReady) return;
+    _handlerReady = true;
+    _ch.setMethodCallHandler((call) async {
+      if (call.method == 'installStatus') {
+        final args = call.arguments;
+        if (args is Map) {
+          _installListener?.call(
+            args['status']?.toString() ?? 'failure',
+            args['message']?.toString() ?? '',
+          );
+        }
+      }
+      return null;
+    });
+  }
+
+  /// يفك APK من حزمة الـ artifact المضغوطة إلى مساحة التطبيق الخاصة (ويحذف الـ ZIP).
+  static Future<ApkFileInfo> extractApkPrivate(
+    String zipPath,
+    String baseName,
+  ) async {
+    final raw = await _ch.invokeMapMethod<String, dynamic>(
+      'extractApkPrivate',
+      <String, dynamic>{'zipPath': zipPath, 'baseName': baseName},
+    );
+    if (raw == null) throw Exception('تعذر استخراج ملف APK من الحزمة');
+    return ApkFileInfo(
+      path: raw['path']?.toString() ?? '',
+      fileName: raw['fileName']?.toString() ?? 'app.apk',
+      size: (raw['size'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  static Future<SavedApkResult> saveApkToDownloads(
+    String path,
+    String name,
+  ) async {
+    final raw = await _ch.invokeMapMethod<String, dynamic>(
+      'saveApkToDownloads',
+      <String, dynamic>{'path': path, 'name': name},
+    );
+    if (raw == null) throw Exception('تعذر حفظ الملف في التنزيلات');
+    return SavedApkResult(
+      uri: raw['uri']?.toString() ?? '',
+      fileName: raw['fileName']?.toString() ?? 'app.apk',
+      displayPath: raw['displayPath']?.toString() ?? '',
+    );
+  }
+
+  static Future<bool> canInstallApks() async {
+    try {
+      return (await _ch.invokeMethod<bool>('canInstallApks')) == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 'started' أو 'needs_permission'
+  static Future<String> installApk(String path) async {
+    final r = await _ch.invokeMethod<String>(
+      'installApk',
+      <String, dynamic>{'path': path},
+    );
+    return r ?? 'started';
+  }
 
   static Future<String?> cacheGet(String key) async {
     try {

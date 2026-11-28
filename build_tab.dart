@@ -60,6 +60,11 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
   bool _downloadingApk = false;
   double _downloadProgress = 0;
   SavedApkResult? _savedApk;
+  ApkFileInfo? _apkFile;
+  String _apkPhase = '';
+  String? _installMsg;
+  bool _installing = false;
+  bool _awaitingInstallPerm = false;
 
   // ملخص الرفع الأخير إن وجد
   int? _uploadedCount;
@@ -80,6 +85,7 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     ConnectionMonitor.instance.restored.addListener(_onConnectionRestored);
+    NativeBridge.setInstallListener(_onInstallStatus);
     _uploadedCount = widget.uploadedCount;
     _skippedLarge = widget.skippedLarge;
     _tick = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -111,6 +117,7 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _appResumed = true;
+      if (_awaitingInstallPerm) unawaited(_continueInstallAfterPermission());
       if (!ConnectionMonitor.instance.online.value) {
         unawaited(ConnectionMonitor.instance.probeNow());
       }
@@ -128,6 +135,7 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
     _loadGen++;
     _tick?.cancel();
     ConnectionMonitor.instance.restored.removeListener(_onConnectionRestored);
+    NativeBridge.setInstallListener(null);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -162,6 +170,8 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
       _uploadedCount = uploadedCount;
       _skippedLarge = skippedLarge;
       _savedApk = null;
+      _apkFile = null;
+      _installMsg = null;
     });
     unawaited(_startForCommit(
       commitSha,
@@ -252,6 +262,8 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
           _failedSummary = null;
           _logFailed = false;
           _savedApk = null;
+      _apkFile = null;
+      _installMsg = null;
           _cancelling = false;
         }
         if (target == null || target.isCompleted) _cancelling = false;
@@ -291,6 +303,8 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
       _failedSummary = null;
       _logFailed = false;
       _savedApk = null;
+      _apkFile = null;
+      _installMsg = null;
       _cancelling = false;
     });
     try {
@@ -519,6 +533,8 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
         _failedSummary = null;
         _logFailed = false;
         _savedApk = null;
+      _apkFile = null;
+      _installMsg = null;
         _cancelling = false;
       }
       _currentRun = run;
@@ -541,6 +557,8 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
       _failedSummary = null;
       _logFailed = false;
       _savedApk = null;
+      _apkFile = null;
+      _installMsg = null;
     });
     try {
       await GithubService.instance.rerunWorkflow(
@@ -689,6 +707,8 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
       _failedSummary = null;
       _logFailed = false;
       _savedApk = null;
+      _apkFile = null;
+      _installMsg = null;
       _cancelling = false;
     });
     ScaffoldMessenger.of(context).showSnackBar(
@@ -744,6 +764,8 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
       _failedSummary = null;
       _logFailed = false;
       _savedApk = null;
+      _apkFile = null;
+      _installMsg = null;
       _cancelling = false;
     });
     ScaffoldMessenger.of(context).showSnackBar(
@@ -810,11 +832,15 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
 
   Future<void> _downloadApk() async {
     final run = _currentRun;
-    if (_downloadingApk || run == null) return;
+    if (_downloadingApk || _installing || run == null) return;
     setState(() {
       _downloadingApk = true;
-      _downloadProgress = 0.05;
+      _downloadProgress = 0.03;
+      _apkPhase = 'جارٍ التحضير';
       _errorMsg = null;
+      _installMsg = null;
+      _apkFile = null;
+      _savedApk = null;
     });
 
     String? tmpZip;
@@ -852,6 +878,8 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
         return;
       }
 
+      // 1) تنزيل الحزمة المضغوطة من GitHub (الأخف حجماً)
+      setState(() => _apkPhase = 'جارٍ تنزيل الحزمة المضغوطة');
       tmpZip = await GithubService.instance.downloadArtifactZip(
         widget.token,
         widget.repo.owner,
@@ -859,14 +887,18 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
         chosen.id,
         onProgress: (p) {
           if (mounted) {
-            setState(() => _downloadProgress = 0.1 + 0.75 * p);
+            setState(() => _downloadProgress = 0.05 + 0.75 * p);
           }
         },
       );
       if (!mounted) return;
-      setState(() => _downloadProgress = 0.90);
 
-      final saved = await NativeBridge.extractAndSaveApk(
+      // 2) فك الضغط داخل التطبيق (في الخلفية على خيط منفصل)
+      setState(() {
+        _downloadProgress = 0.88;
+        _apkPhase = 'جارٍ فك الضغط';
+      });
+      final apk = await NativeBridge.extractApkPrivate(
         tmpZip,
         displayName(widget.repo.name),
       );
@@ -874,11 +906,11 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
       setState(() {
         _downloadingApk = false;
         _downloadProgress = 1.0;
-        _savedApk = saved;
+        _apkFile = apk;
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('تم حفظ التطبيق في ${saved.displayPath}')),
-      );
+
+      // 3) تثبيت فوري
+      await _installApk();
     } on UnauthorizedException {
       if (mounted) setState(() => _downloadingApk = false);
       await _on401();
@@ -895,6 +927,86 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
           if (f.existsSync()) f.deleteSync();
         } catch (_) {}
       }
+    }
+  }
+
+  Future<void> _installApk() async {
+    final apk = _apkFile;
+    if (apk == null || _installing) return;
+    setState(() {
+      _installing = true;
+      _installMsg = 'جارٍ تجهيز التثبيت...';
+      _errorMsg = null;
+    });
+    try {
+      final r = await NativeBridge.installApk(apk.path);
+      if (!mounted) return;
+      if (r == 'needs_permission') {
+        _awaitingInstallPerm = true;
+        setState(() {
+          _installing = false;
+          _installMsg =
+              'اسمح لـ bynBuild بتثبيت التطبيقات من صفحة الإعدادات التي فُتحت، ثم ارجع وسيكتمل التثبيت تلقائياً.';
+        });
+        return;
+      }
+      setState(() => _installMsg = 'جارٍ التثبيت...');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _installing = false;
+        _installMsg = null;
+        _errorMsg = e.toString();
+      });
+    }
+  }
+
+  Future<void> _continueInstallAfterPermission() async {
+    final ok = await NativeBridge.canInstallApks();
+    if (!mounted || !ok) return;
+    _awaitingInstallPerm = false;
+    await _installApk();
+  }
+
+  void _onInstallStatus(String status, String message) {
+    if (!mounted) return;
+    setState(() {
+      switch (status) {
+        case 'pending':
+          _installMsg = 'أكّد التثبيت في نافذة النظام';
+          break;
+        case 'success':
+          _installing = false;
+          _installMsg = 'تم تثبيت التطبيق بنجاح';
+          break;
+        case 'cancelled':
+          _installing = false;
+          _installMsg = 'تم إلغاء التثبيت';
+          break;
+        default:
+          _installing = false;
+          _installMsg = null;
+          _errorMsg = message.isEmpty ? 'فشل التثبيت' : 'فشل التثبيت: $message';
+      }
+    });
+  }
+
+  Future<void> _saveCopyToDownloads() async {
+    final apk = _apkFile;
+    if (apk == null) return;
+    try {
+      final saved = await NativeBridge.saveApkToDownloads(
+        apk.path,
+        displayName(widget.repo.name),
+      );
+      if (!mounted) return;
+      setState(() => _savedApk = saved);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('تم حفظ نسخة في ${saved.displayPath}')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMsg = e.toString());
     }
   }
 
@@ -1144,16 +1256,19 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
                     ),
                   ],
 
-                  // نجاح البناء: زر تنزيل التطبيق + مشاركة/فتح
+                  // نجاح البناء: تنزيل (مضغوط) ← فك ضغط داخل التطبيق ← تثبيت فوري
                   if (_currentRun != null && _currentRun!.isSuccess) ...<Widget>[
                     const SizedBox(height: 14),
                     PButton(
                       label: _downloadingApk
-                          ? 'جارٍ التنزيل (${(_downloadProgress * 100).round()}%)...'
-                          : 'تنزيل التطبيق',
-                      icon: Icons.download_rounded,
+                          ? '$_apkPhase (${(_downloadProgress * 100).round()}%)'
+                          : (_installing
+                              ? 'جارٍ التثبيت...'
+                              : 'تنزيل وتثبيت التطبيق'),
+                      icon: Icons.install_mobile_rounded,
                       height: 48,
-                      onPressed: _downloadingApk ? null : _downloadApk,
+                      onPressed:
+                          (_downloadingApk || _installing) ? null : _downloadApk,
                     ),
                     if (_downloadingApk) ...<Widget>[
                       const SizedBox(height: 10),
@@ -1167,7 +1282,7 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
                         ),
                       ),
                     ],
-                    if (_savedApk != null) ...<Widget>[
+                    if (_apkFile != null) ...<Widget>[
                       const SizedBox(height: 12),
                       Container(
                         padding: const EdgeInsets.all(12),
@@ -1175,21 +1290,83 @@ class BuildTabState extends State<BuildTab> with WidgetsBindingObserver {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: <Widget>[
-                            Text(
-                              'تم الحفظ: ${_savedApk!.displayPath}',
-                              textDirection: TextDirection.ltr,
-                              textAlign: TextAlign.right,
-                              style: const TextStyle(
-                                  fontSize: 12.5, color: C.ok),
-                            ),
-                            const SizedBox(height: 10),
-                            OButton(
-                              label: 'مشاركة / فتح',
-                              icon: Icons.share_outlined,
-                              height: 42,
-                              onPressed: () =>
-                                  NativeBridge.shareApk(_savedApk!.uri),
-                            ),
+                            Row(children: <Widget>[
+                              Container(
+                                width: 40,
+                                height: 40,
+                                decoration: BoxDecoration(
+                                  color: C.ok.withValues(alpha: .13),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: const Icon(Icons.android_rounded,
+                                    size: 22, color: C.ok),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    Text(
+                                      _apkFile!.fileName,
+                                      textDirection: TextDirection.ltr,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w700),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      'APK • ${formatBytes(_apkFile!.size)} • جاهز للتثبيت',
+                                      style: const TextStyle(
+                                          fontSize: 12, color: C.muted),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ]),
+                            if (_installMsg != null) ...<Widget>[
+                              const SizedBox(height: 10),
+                              Text(
+                                _installMsg!,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  height: 1.45,
+                                  color: _installMsg!.startsWith('تم تثبيت')
+                                      ? C.ok
+                                      : C.muted,
+                                ),
+                              ),
+                            ],
+                            const SizedBox(height: 12),
+                            Row(children: <Widget>[
+                              Expanded(
+                                child: OButton(
+                                  label: 'تثبيت',
+                                  icon: Icons.install_mobile_rounded,
+                                  height: 42,
+                                  onPressed: _installing ? null : _installApk,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: OButton(
+                                  label: 'حفظ نسخة',
+                                  icon: Icons.download_rounded,
+                                  height: 42,
+                                  onPressed: _saveCopyToDownloads,
+                                ),
+                              ),
+                            ]),
+                            if (_savedApk != null) ...<Widget>[
+                              const SizedBox(height: 8),
+                              Text(
+                                'تم الحفظ: ${_savedApk!.displayPath}',
+                                textDirection: TextDirection.ltr,
+                                textAlign: TextAlign.right,
+                                style: const TextStyle(
+                                    fontSize: 12, color: C.ok),
+                              ),
+                            ],
                           ],
                         ),
                       ),

@@ -8,6 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ANDROID = ROOT / "android"
 APP_PACKAGE = "com.bynbuild.app"
 APP_LABEL = "bynBuild"
+BG_COLOR = (244, 248, 255, 255)  # خلفية الأيقونة (#F4F8FF)
+BG_HEX = "#F4F8FF"
 
 QUERIES_BLOCK = """    <queries>
         <intent>
@@ -54,6 +56,7 @@ def patch_manifest() -> None:
     permissions = [
         '<uses-permission android:name="android.permission.INTERNET"/>',
         '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>',
+        '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>',
     ]
     missing = [p for p in permissions if p not in text]
     if missing:
@@ -93,7 +96,7 @@ def install_launcher_icon() -> None:
         print("warning: app_icon.png غير موجود، سيبقى الرمز الافتراضي")
         return
     try:
-        from PIL import Image
+        from PIL import Image, ImageDraw
     except ImportError:
         print("warning: Pillow غير مثبّت، سيبقى الرمز الافتراضي")
         return
@@ -105,10 +108,19 @@ def install_launcher_icon() -> None:
         folder = res / f"mipmap-{name}"
         folder.mkdir(parents=True, exist_ok=True)
         legacy = int(48 * ratio)
-        logo.resize((legacy, legacy), Image.LANCZOS).save(folder / "ic_launcher.png")
-        # الأيقونة الأمامية للـ adaptive: 108dp، والشعار داخل المنطقة الآمنة (~72dp)
+        # أيقونة قديمة (أندرويد < 8): مربع مستدير فاتح + الشعار
+        big = legacy * 4
+        tile = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+        ImageDraw.Draw(tile).rounded_rectangle(
+            (0, 0, big - 1, big - 1), radius=int(big * 0.22), fill=BG_COLOR
+        )
+        mark = logo.resize((int(big * 0.84), int(big * 0.84)), Image.LANCZOS)
+        off0 = (big - mark.width) // 2
+        tile.paste(mark, (off0, off0), mark)
+        tile.resize((legacy, legacy), Image.LANCZOS).save(folder / "ic_launcher.png")
+        # الأيقونة الأمامية للـ adaptive: 108dp، والشعار داخل المنطقة الآمنة (~66dp)
         canvas = int(108 * ratio)
-        inner = int(72 * ratio)
+        inner = int(66 * ratio)
         fg = Image.new("RGBA", (canvas, canvas), (0, 0, 0, 0))
         small = logo.resize((inner, inner), Image.LANCZOS)
         off = (canvas - inner) // 2
@@ -132,7 +144,7 @@ def install_launcher_icon() -> None:
     (values / "ic_launcher_colors.xml").write_text(
         '<?xml version="1.0" encoding="utf-8"?>\n'
         "<resources>\n"
-        '    <color name="ic_launcher_background">#050B1E</color>\n'
+        '    <color name="ic_launcher_background">#F4F8FF</color>\n'
         "</resources>\n",
         encoding="utf-8",
     )

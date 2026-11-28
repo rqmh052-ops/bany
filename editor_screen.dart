@@ -7,15 +7,34 @@ import 'package:material_ui/material_ui.dart';
 import 'github_service.dart';
 import 'theme.dart';
 
-// ───────── تلوين الصيغة (خفيف وسريع، يعمل على الهاتف بدون مكتبات) ─────────
-class _CodeController extends TextEditingController {
-  _CodeController();
+// ───────── المحرر: تلوين الكود (نفس أسلوب محرر «بيان») ─────────
+const Set<String> _codeExts = <String>{
+  'dart', 'kt', 'kts', 'java', 'js', 'ts', 'c', 'h', 'cpp', 'cs', 'go', 'rs',
+  'swift', 'gradle', 'php', 'py', 'yml', 'yaml', 'sh', 'toml', 'properties',
+  'rb', 'conf', 'xml', 'html', 'htm', 'svg', 'json', 'css',
+};
 
-  RegExp? _re;
-  static const int _maxHighlightChars = 120000;
+// جزء نصي له لون (أو لا): يُقسَّم لاحقاً عند حدود التظليل
+class _Seg {
+  const _Seg(this.start, this.end, this.style);
+  final int start, end;
+  final TextStyle? style;
+}
 
+class CodeController extends TextEditingController {
+  CodeController(String text)
+      : super.fromValue(TextEditingValue(
+            text: text, selection: TextSelection.collapsed(offset: text.length)));
+
+  static const int _maxHighlightChars = 150000;
   static const String _kw =
       'abstract|as|async|await|break|case|catch|class|const|continue|default|do|else|enum|export|extends|extension|false|final|finally|for|fun|func|function|get|if|implements|import|in|interface|is|late|let|new|null|object|override|package|private|protected|public|required|return|set|static|super|switch|this|throw|true|try|typedef|val|var|void|when|while|with|yield|def|elif|lambda|from|pass|None|True|False|and|or|not|self|struct|impl|fn|mut|pub|use|mod|type|where|echo|fi|then|done|local';
+
+  RegExp? _re;
+
+  // نتائج البحث الحالية (تظليل)
+  List<TextRange> _matches = const <TextRange>[];
+  int _current = -1;
 
   void setLang(String ext) {
     String? comment;
@@ -35,6 +54,7 @@ class _CodeController extends TextEditingController {
       case 'swift':
       case 'gradle':
       case 'php':
+      case 'css':
         comment = r'//[^\n]*|/\*[\s\S]*?\*/';
         break;
       case 'py':
@@ -64,17 +84,16 @@ class _CodeController extends TextEditingController {
     _re = RegExp(
       '($comment)'
       '|("(?:\\\\.|[^"\\\\\\n])*"|\'(?:\\\\.|[^\'\\\\\\n])*\')'
-      '|(\\b(?:$_kw)\\b)'
-      '|(\\b\\d+(?:\\.\\d+)?\\b)',
+      '|(\\b\\d+(?:\\.\\d+)?\\b)'
+      '|(\\b(?:$_kw)\\b)',
     );
   }
 
-  static const TextStyle _sComment =
-      TextStyle(color: C.dim, fontStyle: FontStyle.italic);
-  static const TextStyle _sString = TextStyle(color: C.ok);
-  static const TextStyle _sKeyword =
-      TextStyle(color: C.accentEdge, fontWeight: FontWeight.w700);
-  static const TextStyle _sNumber = TextStyle(color: C.warn);
+  void setMatches(List<TextRange> matches, int current) {
+    _matches = matches;
+    _current = current;
+    notifyListeners();
+  }
 
   @override
   TextSpan buildTextSpan({
@@ -82,35 +101,207 @@ class _CodeController extends TextEditingController {
     TextStyle? style,
     required bool withComposing,
   }) {
-    final re = _re;
     final t = text;
-    if (re == null || t.isEmpty || t.length > _maxHighlightChars) {
+    final re = _re;
+    if (t.isEmpty || t.length > _maxHighlightChars) {
       return super.buildTextSpan(
         context: context,
         style: style,
         withComposing: withComposing,
       );
     }
-    final spans = <TextSpan>[];
-    var last = 0;
-    for (final m in re.allMatches(t)) {
-      if (m.end == m.start) continue;
-      if (m.start > last) spans.add(TextSpan(text: t.substring(last, m.start)));
-      final TextStyle st;
-      if (m.group(1) != null) {
-        st = _sComment;
-      } else if (m.group(2) != null) {
-        st = _sString;
-      } else if (m.group(3) != null) {
-        st = _sKeyword;
-      } else {
-        st = _sNumber;
+    final segs = <_Seg>[];
+    var i = 0;
+    if (re != null) {
+      for (final m in re.allMatches(t)) {
+        if (m.end == m.start) continue;
+        if (m.start > i) segs.add(_Seg(i, m.start, null));
+        final TextStyle st;
+        if (m.group(1) != null) {
+          st = const TextStyle(color: C.dim, fontStyle: FontStyle.italic);
+        } else if (m.group(2) != null) {
+          st = const TextStyle(color: C.ok);
+        } else if (m.group(3) != null) {
+          st = const TextStyle(color: C.warn);
+        } else {
+          st = const TextStyle(color: C.accent);
+        }
+        segs.add(_Seg(m.start, m.end, st));
+        i = m.end;
       }
-      spans.add(TextSpan(text: m.group(0), style: st));
-      last = m.end;
     }
-    if (last < t.length) spans.add(TextSpan(text: t.substring(last)));
-    return TextSpan(style: style, children: spans);
+    if (i < t.length) segs.add(_Seg(i, t.length, null));
+
+    if (_matches.isEmpty) {
+      return TextSpan(style: style, children: <TextSpan>[
+        for (final s in segs)
+          TextSpan(text: t.substring(s.start, s.end), style: s.style),
+      ]);
+    }
+
+    // علامة لكل حرف: 1 نتيجة بحث، 3 النتيجة الحالية (الأعلى أولوية)
+    final marks = List<int>.filled(t.length, 0);
+    void paint(TextRange r, int value) {
+      final from = r.start < 0 ? 0 : r.start;
+      final to = r.end > t.length ? t.length : r.end;
+      for (var j = from; j < to; j++) {
+        marks[j] = value;
+      }
+    }
+
+    for (final r in _matches) {
+      paint(r, 1);
+    }
+    if (_current >= 0 && _current < _matches.length) {
+      paint(_matches[_current], 3);
+    }
+
+    final out = <TextSpan>[];
+    for (final s in segs) {
+      var a = s.start;
+      while (a < s.end) {
+        final mark = marks[a];
+        var b = a + 1;
+        while (b < s.end && marks[b] == mark) {
+          b++;
+        }
+        TextStyle? st = s.style;
+        if (mark != 0) {
+          final bg = mark == 1
+              ? C.warn.withValues(alpha: .28)
+              : C.warn.withValues(alpha: .62);
+          st = (st ?? const TextStyle()).copyWith(backgroundColor: bg);
+        }
+        out.add(TextSpan(text: t.substring(a, b), style: st));
+        a = b;
+      }
+    }
+    return TextSpan(style: style, children: out);
+  }
+}
+
+// ───────── المحرر: المسافات والأقواس التلقائية ─────────
+// يعمل فقط على إدخال/حذف حرف واحد عند المؤشر، ولا يتدخل أثناء الإدخال المركب
+class CodeEditFormatter extends TextInputFormatter {
+  const CodeEditFormatter();
+
+  static const Map<String, String> _pairs = <String, String>{
+    '(': ')',
+    '[': ']',
+    '{': '}',
+    '"': '"',
+    "'": "'",
+  };
+  static const Set<String> _closers = <String>{')', ']', '}'};
+  static const Set<String> _strPrefixes = <String>{
+    'r', 'b', 'u', 'f', 'rb', 'br', 'fr', 'rf'
+  };
+  static final RegExp _word = RegExp(r'[\p{L}\p{N}_]', unicode: true);
+  static final RegExp _prefix =
+      RegExp(r'(?:^|[^\p{L}\p{N}_])([A-Za-z]{1,2})$', unicode: true);
+  static final RegExp _indent = RegExp(r'^[ \t]*');
+
+  @override
+  TextEditingValue formatEditUpdate(
+      TextEditingValue oldV, TextEditingValue newV) {
+    // لا نتدخل أثناء الإدخال المركب (العربية وغيرها)
+    if (newV.composing.isValid && !newV.composing.isCollapsed) return newV;
+    final os = oldV.selection, ns = newV.selection;
+    if (!os.isValid || !os.isCollapsed || !ns.isValid || !ns.isCollapsed) {
+      return newV;
+    }
+    final o = oldV.text, n = newV.text, pos = os.baseOffset;
+    if (pos < 0 || pos > o.length) return newV;
+
+    // إدخال حرف واحد عند المؤشر
+    if (n.length == o.length + 1 &&
+        ns.baseOffset == pos + 1 &&
+        n.startsWith(o.substring(0, pos)) &&
+        n.endsWith(o.substring(pos))) {
+      final ch = n[pos];
+      if (ch == '\n') return _enter(o, pos);
+      if (_closers.contains(ch)) {
+        // تجاوز قوس الإغلاق الموجود بدل إضافة قوس جديد
+        if (pos < o.length && o[pos] == ch) return _skip(o, pos);
+        return newV;
+      }
+      if (ch == '"' || ch == "'") return _quote(newV, o, pos, ch);
+      final close = _pairs[ch];
+      if (close != null) {
+        if (pos < o.length && o[pos] == close) return newV;
+        return _make(
+            o.substring(0, pos) + ch + close + o.substring(pos), pos + 1);
+      }
+      return newV;
+    }
+
+    // حذف حرف واحد قبل المؤشر (Backspace) داخل زوج فارغ
+    if (n.length == o.length - 1 &&
+        pos >= 1 &&
+        pos < o.length &&
+        ns.baseOffset == pos - 1 &&
+        n == o.substring(0, pos - 1) + o.substring(pos)) {
+      final del = o[pos - 1];
+      final close = _pairs[del];
+      if (close != null && o[pos] == close) {
+        final isQuote = del == '"' || del == "'";
+        if (isQuote && _count(_lineBefore(o, pos - 1), del).isOdd) return newV;
+        return _make(o.substring(0, pos - 1) + o.substring(pos + 1), pos - 1);
+      }
+    }
+    return newV;
+  }
+
+  static TextEditingValue _make(String text, int caret) => TextEditingValue(
+      text: text, selection: TextSelection.collapsed(offset: caret));
+
+  static TextEditingValue _skip(String o, int pos) => _make(o, pos + 1);
+
+  static String _lineBefore(String t, int pos) {
+    final s = pos == 0 ? 0 : t.lastIndexOf('\n', pos - 1) + 1;
+    return t.substring(s, pos);
+  }
+
+  static int _count(String s, String ch) {
+    var c = 0;
+    for (var i = 0; i < s.length; i++) {
+      if (s[i] == ch) c++;
+    }
+    return c;
+  }
+
+  // Enter: نحافظ على مسافة السطر السابق، ونزيد 4 مسافات بعد ":" أو "{" أو "(" أو "["
+  static TextEditingValue _enter(String o, int pos) {
+    final before = _lineBefore(o, pos);
+    final indent = _indent.firstMatch(before)![0]!;
+    final code = before.trimRight();
+    final trimmed = code.trimLeft();
+    final isComment = trimmed.startsWith('#') || trimmed.startsWith('//');
+    final more = !isComment &&
+        (code.endsWith(':') ||
+            code.endsWith('{') ||
+            code.endsWith('(') ||
+            code.endsWith('['));
+    final extra = more ? '    ' : '';
+    final ins = '\n$indent$extra';
+    return _make(o.substring(0, pos) + ins + o.substring(pos), pos + ins.length);
+  }
+
+  static bool _isStrPrefix(String before) {
+    final m = _prefix.firstMatch(before);
+    return m != null && _strPrefixes.contains(m[1]!.toLowerCase());
+  }
+
+  static TextEditingValue _quote(
+      TextEditingValue newV, String o, int pos, String q) {
+    final before = _lineBefore(o, pos);
+    final inside = _count(before, q).isOdd; // نحن داخل نص مفتوح
+    final next = pos < o.length ? o[pos] : '';
+    final prev = pos > 0 ? o[pos - 1] : '';
+    if (next == q && inside) return _skip(o, pos);
+    if (next == q || inside || prev == q) return newV;
+    if (_word.hasMatch(prev) && !_isStrPrefix(before)) return newV;
+    return _make(o.substring(0, pos) + q + q + o.substring(pos), pos + 1);
   }
 }
 
@@ -138,36 +329,43 @@ class EditorScreen extends StatefulWidget {
 class _EditorScreenState extends State<EditorScreen> {
   static const int _maxEditableBytes = 1024 * 1024; // 1 MB
   static const int _maxImagePreviewBytes = 5 * 1024 * 1024; // 5 MB
+  static const int _maxHits = 3000;
 
-  final _CodeController _ctrl = _CodeController();
+  final CodeController _code = CodeController('');
+  final FocusNode _focus = FocusNode();
   final UndoHistoryController _undo = UndoHistoryController();
-  final ScrollController _vScroll = ScrollController();
-  final ScrollController _hScroll = ScrollController();
-  final TextEditingController _findCtrl = TextEditingController();
-  final TextEditingController _replCtrl = TextEditingController();
+  final ScrollController _scroll = ScrollController();
+  final ScrollController _hScroll = ScrollController(); // أسطر طويلة بدون التفاف
+  final GlobalKey _fieldKey = GlobalKey();
+  final GlobalKey _viewKey = GlobalKey();
+  final TextEditingController _searchCtl = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
   final ValueNotifier<bool> _dirtyN = ValueNotifier<bool>(false);
 
   bool _loading = true;
   bool _saving = false;
   bool _nonEditable = false;
-  bool _wrapLines = false;
-  bool _showFind = false;
-  bool _preview = false;
   bool _changed = false; // تغيّر شيء في المشروع (لتحديث قائمة الملفات عند الرجوع)
-  double _fontSize = 13.5;
   String? _nonEditableReason;
   Uint8List? _previewImageBytes;
   String _originalText = '';
   String? _error;
+  bool _loadFailed = false;
+  String _lastSeenText = '';
 
+  // البحث داخل المحرر (بحث فقط)
+  bool _searching = false;
+  List<TextRange> _hits = const <TextRange>[];
+  int _hit = -1;
+
+  // ترقيم الأسطر (يُعاد بناؤه فقط عند تغيّر عدد الأسطر)
   int _lineCount = 1;
-  int _longestLine = 0;
   String _gutterText = '1';
-  List<int> _matches = const <int>[];
-  int _matchIdx = -1;
+  double _textWidth = 0;
 
-  Timer? _metricsTimer;
+  Timer? _searchTimer;
   Timer? _draftTimer;
+  Timer? _metricsTimer;
 
   String get _fileName => widget.entry.path.split('/').last;
   String get _ext {
@@ -175,10 +373,8 @@ class _EditorScreenState extends State<EditorScreen> {
     return i <= 0 ? '' : _fileName.substring(i + 1).toLowerCase();
   }
 
-  String get _draftKey => 'draft:${widget.repo.owner}/${widget.repo.name}:${widget.entry.path}';
-
-  bool get _isMarkdown => _ext == 'md' || _ext == 'markdown';
-  bool get _isJson => _ext == 'json';
+  String get _draftKey =>
+      'draft:${widget.repo.owner}/${widget.repo.name}:${widget.entry.path}';
 
   bool _isImagePath(String path) {
     final low = path.toLowerCase();
@@ -192,88 +388,100 @@ class _EditorScreenState extends State<EditorScreen> {
   @override
   void initState() {
     super.initState();
-    _ctrl.setLang(_ext);
-    _ctrl.addListener(_onTextChanged);
-    unawaited(_restorePrefs());
+    _code.setLang(_ext);
+    _code.addListener(_onChanged);
     unawaited(_load());
   }
 
   @override
   void dispose() {
-    _metricsTimer?.cancel();
+    _searchTimer?.cancel();
     _draftTimer?.cancel();
-    _ctrl.removeListener(_onTextChanged);
-    _ctrl.dispose();
+    _metricsTimer?.cancel();
+    _code.removeListener(_onChanged);
+    _code.dispose();
+    _focus.dispose();
     _undo.dispose();
-    _vScroll.dispose();
+    _scroll.dispose();
     _hScroll.dispose();
-    _findCtrl.dispose();
-    _replCtrl.dispose();
+    _searchCtl.dispose();
+    _searchFocus.dispose();
     _dirtyN.dispose();
     super.dispose();
   }
 
-  Future<void> _restorePrefs() async {
-    final v = await LocalCache.read('editor_font');
-    if (v is num && mounted) {
-      setState(() => _fontSize = v.toDouble().clamp(11.0, 22.0));
-    }
-  }
-
-  void _setFont(double v) {
-    final nv = v.clamp(11.0, 22.0);
-    setState(() => _fontSize = nv);
-    unawaited(LocalCache.write('editor_font', nv));
-  }
-
-  void _onTextChanged() {
-    final d = !widget.readOnly && !_nonEditable && _ctrl.text != _originalText;
+  void _onChanged() {
+    final t = _code.text;
+    if (t == _lastSeenText) return; // تغيير في المؤشر/التحديد أو التظليل فقط
+    _lastSeenText = t;
+    final d = !widget.readOnly && !_nonEditable && _code.text != _originalText;
     if (d != _dirtyN.value) _dirtyN.value = d;
     _metricsTimer?.cancel();
-    _metricsTimer = Timer(const Duration(milliseconds: 150), _recomputeMetrics);
+    _metricsTimer = Timer(const Duration(milliseconds: 90), () {
+      if (mounted) _recomputeMetrics();
+    });
     if (!widget.readOnly) {
       _draftTimer?.cancel();
       _draftTimer = Timer(const Duration(seconds: 2), _saveDraft);
     }
+    if (_searching && _searchCtl.text.isNotEmpty) _scheduleSearch(jump: false);
   }
 
   void _saveDraft() {
     if (!mounted) return;
-    if (_dirtyN.value && _ctrl.text.length < 250000) {
-      unawaited(LocalCache.write(_draftKey, _ctrl.text, maxBytes: 300 * 1024));
+    if (_dirtyN.value && _code.text.length < 250000) {
+      unawaited(LocalCache.write(_draftKey, _code.text, maxBytes: 300 * 1024));
     } else if (!_dirtyN.value) {
       unawaited(LocalCache.write(_draftKey, null));
     }
   }
 
+  // عدد الأسطر + عرض أطول سطر (الحقل بعرض أطول سطر فلا يلتفّ أي سطر)
   void _recomputeMetrics() {
-    if (!mounted) return;
-    final t = _ctrl.text;
+    final text = _code.text;
     var lines = 1;
-    var longest = 0;
-    var cur = 0;
-    for (var i = 0; i < t.length; i++) {
-      if (t.codeUnitAt(i) == 10) {
-        lines++;
-        if (cur > longest) longest = cur;
-        cur = 0;
-      } else {
-        cur++;
+    var bestStart = 0, bestLen = 0, start = 0;
+    final n = text.length;
+    for (var i = 0; i <= n; i++) {
+      if (i == n || text.codeUnitAt(i) == 10) {
+        final len = i - start;
+        if (len > bestLen) {
+          bestLen = len;
+          bestStart = start;
+        }
+        start = i + 1;
+        if (i < n) lines++;
       }
     }
-    if (cur > longest) longest = cur;
-    if (lines != _lineCount || longest != _longestLine) {
+    var width = 0.0;
+    if (bestLen > 0) {
+      if (bestLen > 4000) {
+        width = bestLen * 8.4; // تقدير سريع للأسطر الضخمة جداً
+      } else {
+        final tp = TextPainter(
+          text: TextSpan(
+              text: text.substring(bestStart, bestStart + bestLen), style: mono),
+          textDirection: TextDirection.ltr,
+          maxLines: 1,
+        )..layout();
+        width = tp.width;
+        tp.dispose();
+      }
+    }
+    var gutter = _gutterText;
+    if (lines != _lineCount) {
       final sb = StringBuffer();
       for (var i = 1; i <= lines; i++) {
         if (i > 1) sb.write('\n');
         sb.write(i);
       }
-      _lineCount = lines;
-      _longestLine = longest;
-      _gutterText = sb.toString();
+      gutter = sb.toString();
     }
-    if (_showFind) _computeMatches(keepIndex: true);
-    setState(() {});
+    setState(() {
+      _lineCount = lines;
+      _gutterText = gutter;
+      _textWidth = width;
+    });
   }
 
   Future<void> _on401() async {
@@ -285,6 +493,7 @@ class _EditorScreenState extends State<EditorScreen> {
     setState(() {
       _loading = true;
       _error = null;
+      _loadFailed = false;
       _nonEditable = false;
       _nonEditableReason = null;
       _previewImageBytes = null;
@@ -345,7 +554,10 @@ class _EditorScreenState extends State<EditorScreen> {
         return;
       }
       _originalText = decoded;
-      _ctrl.text = decoded;
+      _code.value = TextEditingValue(
+        text: decoded,
+        selection: const TextSelection.collapsed(offset: 0),
+      );
       _recomputeMetrics();
       setState(() => _loading = false);
 
@@ -361,7 +573,10 @@ class _EditorScreenState extends State<EditorScreen> {
             cancelLabel: 'تجاهل',
           );
           if (restore && mounted) {
-            _ctrl.text = draft;
+            _code.value = TextEditingValue(
+              text: draft,
+              selection: TextSelection.collapsed(offset: draft.length),
+            );
             _recomputeMetrics();
           } else {
             unawaited(LocalCache.write(_draftKey, null));
@@ -374,6 +589,7 @@ class _EditorScreenState extends State<EditorScreen> {
       if (!mounted) return;
       setState(() {
         _loading = false;
+        _loadFailed = true;
         _error = e.toString();
       });
     }
@@ -381,12 +597,13 @@ class _EditorScreenState extends State<EditorScreen> {
 
   Future<void> _save() async {
     if (!_dirtyN.value || _saving) return;
+    _focus.unfocus();
     setState(() {
       _saving = true;
       _error = null;
     });
     try {
-      final text = _ctrl.text;
+      final text = _code.text;
       await GithubService.instance.commitChanges(
         token: widget.token,
         owner: widget.repo.owner,
@@ -398,7 +615,7 @@ class _EditorScreenState extends State<EditorScreen> {
       if (!mounted) return;
       _originalText = text;
       _changed = true;
-      _dirtyN.value = _ctrl.text != _originalText;
+      _dirtyN.value = _code.text != _originalText;
       unawaited(LocalCache.write(_draftKey, null));
       setState(() => _saving = false);
       ScaffoldMessenger.of(context).showSnackBar(
@@ -555,364 +772,261 @@ class _EditorScreenState extends State<EditorScreen> {
     if (mounted) Navigator.pop(context, _changed);
   }
 
-  // ───────── بحث واستبدال وانتقال ─────────
-  void _computeMatches({bool keepIndex = false}) {
-    final q = _findCtrl.text.toLowerCase();
-    if (q.isEmpty) {
-      setState(() {
-        _matches = const <int>[];
-        _matchIdx = -1;
-      });
+  // ───── التمرير إلى موضع (منتصف المساحة الظاهرة) ─────
+  EditableTextState? _findEditable() {
+    EditableTextState? found;
+    void visit(Element el) {
+      if (found != null) return;
+      if (el is StatefulElement && el.state is EditableTextState) {
+        found = el.state as EditableTextState;
+        return;
+      }
+      el.visitChildren(visit);
+    }
+
+    final ctx = _fieldKey.currentContext;
+    if (ctx is Element) visit(ctx);
+    return found;
+  }
+
+  void _scrollToOffset(int offset) {
+    try {
+      final editable = _findEditable();
+      final view = _viewKey.currentContext?.findRenderObject();
+      if (editable == null || view is! RenderBox || !_scroll.hasClients) return;
+      final render = editable.renderEditable;
+      if (!render.hasSize) return;
+      final caret = render.getLocalRectForCaret(TextPosition(offset: offset));
+      final caretY = render.localToGlobal(caret.center).dy;
+      final centerY = view.localToGlobal(Offset(0, view.size.height / 2)).dy;
+      final pos = _scroll.position;
+      final target = (pos.pixels + caretY - centerY)
+          .clamp(pos.minScrollExtent, pos.maxScrollExtent)
+          .toDouble();
+      unawaited(_scroll.animateTo(
+        target,
+        duration: const Duration(milliseconds: 320),
+        curve: Curves.easeOutCubic,
+      ));
+      if (_hScroll.hasClients) {
+        final hp = _hScroll.position;
+        final targetX = (caret.center.dx - hp.viewportDimension / 2)
+            .clamp(hp.minScrollExtent, hp.maxScrollExtent)
+            .toDouble();
+        unawaited(_hScroll.animateTo(
+          targetX,
+          duration: const Duration(milliseconds: 320),
+          curve: Curves.easeOutCubic,
+        ));
+      }
+    } catch (_) {
+      // التمرير تحسين فقط
+    }
+  }
+
+  // ───── البحث داخل المحرر (بحث فقط) ─────
+  void _toggleSearch() {
+    if (_searching) {
+      _closeSearch();
       return;
     }
-    final t = _ctrl.text.toLowerCase();
-    final list = <int>[];
-    var from = 0;
-    while (list.length < 5000) {
-      final i = t.indexOf(q, from);
-      if (i < 0) break;
-      list.add(i);
-      from = i + q.length;
-    }
+    setState(() => _searching = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _searchFocus.requestFocus();
+    });
+    if (_searchCtl.text.isNotEmpty) _runSearch(jump: false);
+  }
+
+  void _closeSearch() {
+    _searchTimer?.cancel();
+    _searchFocus.unfocus();
+    _code.setMatches(const <TextRange>[], -1);
     setState(() {
-      _matches = list;
-      if (list.isEmpty) {
-        _matchIdx = -1;
-      } else if (!keepIndex || _matchIdx < 0 || _matchIdx >= list.length) {
-        _matchIdx = 0;
-      }
+      _searching = false;
+      _hits = const <TextRange>[];
+      _hit = -1;
     });
   }
 
-  void _scrollToOffset(int charOffset) {
-    if (!_vScroll.hasClients) return;
-    final text = _ctrl.text;
-    final end = charOffset > text.length ? text.length : charOffset;
-    var line = 0;
-    for (var i = 0; i < end; i++) {
-      if (text.codeUnitAt(i) == 10) line++;
+  void _scheduleSearch({required bool jump}) {
+    _searchTimer?.cancel();
+    _searchTimer = Timer(Duration(milliseconds: jump ? 150 : 250), () {
+      if (mounted) _runSearch(jump: jump);
+    });
+  }
+
+  void _runSearch({required bool jump}) {
+    final q = _searchCtl.text;
+    if (!_searching || q.isEmpty) {
+      _code.setMatches(const <TextRange>[], -1);
+      setState(() {
+        _hits = const <TextRange>[];
+        _hit = -1;
+      });
+      return;
     }
-    final y = 12 + line * _fontSize * 1.5 - 140;
-    final max = _vScroll.position.maxScrollExtent;
-    unawaited(_vScroll.animateTo(
-      y < 0 ? 0 : (y > max ? max : y),
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOut,
-    ));
-  }
-
-  void _gotoMatch(int i) {
-    if (_matches.isEmpty) return;
-    final idx = (i + _matches.length) % _matches.length;
-    final start = _matches[idx];
-    setState(() => _matchIdx = idx);
-    _ctrl.selection =
-        TextSelection(baseOffset: start, extentOffset: start + _findCtrl.text.length);
-    _scrollToOffset(start);
-  }
-
-  void _replaceCurrent() {
-    if (_matchIdx < 0 || _matchIdx >= _matches.length || widget.readOnly) return;
-    final start = _matches[_matchIdx];
-    final len = _findCtrl.text.length;
-    final t = _ctrl.text;
-    final nt = t.replaceRange(start, start + len, _replCtrl.text);
-    _ctrl.value = TextEditingValue(
-      text: nt,
-      selection: TextSelection.collapsed(offset: start + _replCtrl.text.length),
-    );
-    _computeMatches(keepIndex: true);
-  }
-
-  void _replaceAll() {
-    final q = _findCtrl.text;
-    if (q.isEmpty || widget.readOnly || _matches.isEmpty) return;
-    final n = _matches.length;
-    final re = RegExp(RegExp.escape(q), caseSensitive: false);
-    final repl = _replCtrl.text;
-    _ctrl.value = TextEditingValue(
-      text: _ctrl.text.replaceAllMapped(re, (_) => repl),
-      selection: const TextSelection.collapsed(offset: 0),
-    );
-    _computeMatches();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('تم استبدال $n نتيجة')),
-    );
-  }
-
-  Future<void> _gotoLine() async {
-    final c = TextEditingController();
-    final res = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: C.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: const BorderSide(color: C.borderHi),
-        ),
-        title: const Text('الانتقال إلى سطر',
-            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
-        content: TextField(
-          controller: c,
-          autofocus: true,
-          keyboardType: TextInputType.number,
-          textDirection: TextDirection.ltr,
-          decoration: InputDecoration(
-            hintText: '1 - $_lineCount',
-            hintStyle: const TextStyle(color: C.dim),
-            filled: true,
-            fillColor: C.bg,
-            border: ob,
-            enabledBorder: ob,
-            focusedBorder: obFocus,
-          ),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: <Widget>[
-          TextButton(
-              onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
-          TextButton(
-              onPressed: () => Navigator.pop(ctx, c.text),
-              child: const Text('انتقال')),
-        ],
-      ),
-    );
-    c.dispose();
-    final n = int.tryParse((res ?? '').trim());
-    if (n == null || !mounted) return;
-    final target = n < 1 ? 1 : (n > _lineCount ? _lineCount : n);
-    final t = _ctrl.text;
-    var offset = 0;
-    for (var i = 1; i < target; i++) {
-      final nl = t.indexOf('\n', offset);
-      if (nl < 0) break;
-      offset = nl + 1;
-    }
-    _ctrl.selection = TextSelection.collapsed(offset: offset);
-    _scrollToOffset(offset);
-  }
-
-  void _formatJson() {
-    if (widget.readOnly) return;
+    final hits = <TextRange>[];
     try {
-      final pretty =
-          const JsonEncoder.withIndent('  ').convert(jsonDecode(_ctrl.text));
-      _ctrl.value = TextEditingValue(
-        text: pretty,
-        selection: const TextSelection.collapsed(offset: 0),
-      );
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('تم تنسيق JSON')),
-      );
-    } catch (_) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('ملف JSON غير صالح، تعذر التنسيق')),
-      );
+      final re = RegExp(RegExp.escape(q), caseSensitive: false);
+      for (final m in re.allMatches(_code.text)) {
+        hits.add(TextRange(start: m.start, end: m.end));
+        if (hits.length >= _maxHits) break;
+      }
+    } catch (_) {}
+    var idx = -1;
+    if (hits.isNotEmpty) {
+      final caret = _code.selection.isValid ? _code.selection.start : 0;
+      idx = hits.indexWhere((h) => h.start >= caret);
+      if (idx < 0) idx = 0;
     }
+    setState(() {
+      _hits = hits;
+      _hit = idx;
+    });
+    _code.setMatches(hits, idx);
+    if (jump) _selectHit(idx);
   }
 
-  void _copy(String text, String msg) {
-    Clipboard.setData(ClipboardData(text: text));
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  void _selectHit(int i) {
+    if (i < 0 || i >= _hits.length) return;
+    final h = _hits[i];
+    _code.selection = TextSelection(baseOffset: h.start, extentOffset: h.end);
+    _scrollToOffset(h.start);
   }
 
-  // ───────── الواجهة ─────────
-  Widget _toolBtn(IconData icon, String tip, VoidCallback? onTap,
-          {bool active = false}) =>
+  void _stepHit(int delta) {
+    final n = _hits.length;
+    if (n == 0) return;
+    final base = _hit < 0 ? (delta > 0 ? -1 : 0) : _hit;
+    final next = (base + delta + n) % n;
+    setState(() => _hit = next);
+    _code.setMatches(_hits, next);
+    _selectHit(next);
+  }
+
+  // ───── الواجهة ─────
+  Widget _iconBtn(IconData icon, String tip, bool enabled, VoidCallback onTap,
+          {Color? color}) =>
       IconButton(
         tooltip: tip,
-        visualDensity: VisualDensity.compact,
-        onPressed: onTap,
-        color: active ? C.accent : C.text,
-        disabledColor: C.dim,
-        icon: Icon(icon, size: 20),
+        color: color ?? C.text,
+        disabledColor: C.dim.withValues(alpha: .45),
+        onPressed: enabled ? onTap : null,
+        icon: Icon(icon, textDirection: TextDirection.ltr),
       );
 
-  Widget _toolbar() {
-    final ro = widget.readOnly || _saving;
+  Widget _searchBar() {
+    final total = _hits.length;
+    final hasQuery = _searchCtl.text.isNotEmpty;
+    final counter = !hasQuery
+        ? ''
+        : total == 0
+            ? '0/0'
+            : '${_hit + 1}/$total${total >= _maxHits ? '+' : ''}';
+    final enabled = total > 0;
     return Container(
-      height: 42,
-      decoration: const BoxDecoration(
-        color: C.surface,
-        border: Border(bottom: BorderSide(color: C.border)),
-      ),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: Row(children: <Widget>[
-          const SizedBox(width: 6),
-          ValueListenableBuilder<UndoHistoryValue>(
-            valueListenable: _undo,
-            builder: (_, v, __) => Row(children: <Widget>[
-              _toolBtn(Icons.undo_rounded, 'تراجع',
-                  (!ro && v.canUndo) ? _undo.undo : null),
-              _toolBtn(Icons.redo_rounded, 'إعادة',
-                  (!ro && v.canRedo) ? _undo.redo : null),
-            ]),
+      height: 48,
+      margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+      padding: const EdgeInsets.only(right: 12, left: 2),
+      decoration: boxDeco(C.surface),
+      child: Row(children: <Widget>[
+        Expanded(
+          child: TextField(
+            contextMenuBuilder: arContextMenu,
+            controller: _searchCtl,
+            focusNode: _searchFocus,
+            onChanged: (_) => _scheduleSearch(jump: true),
+            onEditingComplete: () => _stepHit(1),
+            textInputAction: TextInputAction.search,
+            autocorrect: false,
+            enableSuggestions: false,
+            cursorColor: C.accent,
+            style: const TextStyle(fontSize: 15),
+            decoration: const InputDecoration.collapsed(
+              hintText: 'ابحث في الملف',
+              hintStyle: TextStyle(color: C.dim),
+            ),
           ),
-          _toolBtn(Icons.search_rounded, 'بحث واستبدال', () {
-            setState(() => _showFind = !_showFind);
-            if (_showFind) _computeMatches();
-          }, active: _showFind),
-          _toolBtn(Icons.format_list_numbered_rounded, 'انتقال إلى سطر',
-              _gotoLine),
-          _toolBtn(Icons.text_decrease_rounded, 'تصغير الخط',
-              () => _setFont(_fontSize - 1)),
-          _toolBtn(Icons.text_increase_rounded, 'تكبير الخط',
-              () => _setFont(_fontSize + 1)),
-          _toolBtn(Icons.wrap_text_rounded,
-              _wrapLines ? 'إلغاء التفاف الأسطر' : 'التفاف الأسطر',
-              () => setState(() => _wrapLines = !_wrapLines),
-              active: _wrapLines),
-          if (_isMarkdown)
-            _toolBtn(Icons.visibility_outlined, 'معاينة Markdown',
-                () => setState(() => _preview = !_preview),
-                active: _preview),
-          if (_isJson && !widget.readOnly)
-            _toolBtn(Icons.data_object_rounded, 'تنسيق JSON', _formatJson),
-        ]),
-      ),
+        ),
+        SizedBox(
+          width: 58,
+          child: Text(
+            counter,
+            textAlign: TextAlign.center,
+            textDirection: TextDirection.ltr,
+            style: TextStyle(
+                fontSize: 13, color: hasQuery && total == 0 ? C.error : C.muted),
+          ),
+        ),
+        _iconBtn(Icons.keyboard_arrow_up_rounded, 'السابق', enabled,
+            () => _stepHit(-1)),
+        _iconBtn(Icons.keyboard_arrow_down_rounded, 'التالي', enabled,
+            () => _stepHit(1)),
+        _iconBtn(Icons.close_rounded, 'إغلاق البحث', true, _closeSearch),
+      ]),
     );
   }
 
-  Widget _findBar() => Container(
-        color: C.surface,
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-        child: Column(children: <Widget>[
-          Row(children: <Widget>[
-            Expanded(
-              child: TextField(
-                controller: _findCtrl,
-                textDirection: TextDirection.ltr,
-                contextMenuBuilder: arContextMenu,
-                onChanged: (_) => _computeMatches(),
-                onSubmitted: (_) => _gotoMatch(_matchIdx + 1),
-                decoration: InputDecoration(
-                  hintText: 'بحث...',
-                  hintStyle: const TextStyle(color: C.dim, fontSize: 13.5),
-                  isDense: true,
-                  filled: true,
-                  fillColor: C.bg,
-                  border: ob,
-                  enabledBorder: ob,
-                  focusedBorder: obFocus,
-                  contentPadding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              _matches.isEmpty
-                  ? (_findCtrl.text.isEmpty ? '' : '0')
-                  : '${_matchIdx + 1}/${_matches.length}',
-              textDirection: TextDirection.ltr,
-              style: const TextStyle(fontSize: 12, color: C.muted),
-            ),
-            _toolBtn(Icons.keyboard_arrow_up_rounded, 'السابق',
-                _matches.isEmpty ? null : () => _gotoMatch(_matchIdx - 1)),
-            _toolBtn(Icons.keyboard_arrow_down_rounded, 'التالي',
-                _matches.isEmpty ? null : () => _gotoMatch(_matchIdx + 1)),
-            _toolBtn(Icons.close_rounded, 'إغلاق',
-                () => setState(() => _showFind = false)),
-          ]),
-          if (!widget.readOnly) ...<Widget>[
-            const SizedBox(height: 6),
-            Row(children: <Widget>[
-              Expanded(
-                child: TextField(
-                  controller: _replCtrl,
-                  textDirection: TextDirection.ltr,
-                  contextMenuBuilder: arContextMenu,
-                  decoration: InputDecoration(
-                    hintText: 'استبدال بـ...',
-                    hintStyle: const TextStyle(color: C.dim, fontSize: 13.5),
-                    isDense: true,
-                    filled: true,
-                    fillColor: C.bg,
-                    border: ob,
-                    enabledBorder: ob,
-                    focusedBorder: obFocus,
-                    contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 10, vertical: 10),
-                  ),
-                ),
-              ),
-              TextButton(
-                onPressed: _matches.isEmpty ? null : _replaceCurrent,
-                child: const Text('استبدال'),
-              ),
-              TextButton(
-                onPressed: _matches.isEmpty ? null : _replaceAll,
-                child: const Text('الكل'),
-              ),
-            ]),
-          ],
-        ]),
-      );
-
-  Widget _editor() {
-    final style = mono.copyWith(fontSize: _fontSize);
-    final charW = _fontSize * 0.62;
-    final showGutter = !_wrapLines;
-    final gutterW = _lineCount.toString().length * charW + 22;
-    final screenW = MediaQuery.of(context).size.width;
-    final needW = _longestLine * charW + 80;
-    final avail = screenW - (showGutter ? gutterW : 0);
-    final contentW = needW > avail ? needW : avail;
-
-    final field = TextField(
-      controller: _ctrl,
-      undoController: _undo,
-      readOnly: widget.readOnly || _saving,
-      maxLines: null,
-      keyboardType: TextInputType.multiline,
-      textDirection: TextDirection.ltr,
-      contextMenuBuilder: arContextMenu,
-      style: style,
-      cursorColor: C.accent,
-      decoration: const InputDecoration(
-        border: InputBorder.none,
-        isCollapsed: true,
-        contentPadding: EdgeInsets.fromLTRB(8, 12, 8, 220),
-      ),
-    );
-
-    return Container(
-      color: C.console,
-      child: SingleChildScrollView(
-        controller: _vScroll,
-        child: Row(
-          textDirection: TextDirection.ltr,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            if (showGutter)
-              Container(
-                width: gutterW,
-                padding: const EdgeInsets.only(top: 12, right: 8),
-                decoration: const BoxDecoration(
-                  color: C.surface,
-                  border: Border(right: BorderSide(color: C.border)),
-                ),
-                child: Text(
+  Widget _editor() => Container(
+        margin: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+        decoration: boxDeco(C.surface),
+        clipBehavior: Clip.antiAlias,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _focus.requestFocus(),
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: SingleChildScrollView(
+              key: _viewKey,
+              controller: _scroll,
+              padding: const EdgeInsets.all(14),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: <Widget>[
+                Text(
                   _gutterText,
                   textAlign: TextAlign.right,
-                  style: style.copyWith(color: C.dim),
+                  style: mono.copyWith(color: C.dim),
                 ),
-              ),
-            Expanded(
-              child: _wrapLines
-                  ? field
-                  : SingleChildScrollView(
-                      controller: _hScroll,
-                      scrollDirection: Axis.horizontal,
-                      child: SizedBox(width: contentW, child: field),
-                    ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: LayoutBuilder(
+                    builder: (context, box) {
+                      final need = _textWidth + 48;
+                      final width = need > box.maxWidth ? need : box.maxWidth;
+                      return SingleChildScrollView(
+                        controller: _hScroll,
+                        scrollDirection: Axis.horizontal,
+                        child: SizedBox(
+                          width: width,
+                          child: TextField(
+                            key: _fieldKey,
+                            contextMenuBuilder: arContextMenu,
+                            controller: _code,
+                            focusNode: _focus,
+                            undoController: _undo,
+                            readOnly: widget.readOnly || _saving,
+                            inputFormatters: _codeExts.contains(_ext)
+                                ? const <TextInputFormatter>[CodeEditFormatter()]
+                                : const <TextInputFormatter>[],
+                            maxLines: null,
+                            keyboardType: TextInputType.multiline,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            cursorColor: C.accent,
+                            onTapOutside: (_) {},
+                            style: mono,
+                            decoration:
+                                const InputDecoration.collapsed(hintText: null),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ]),
             ),
-          ],
+          ),
         ),
-      ),
-    );
-  }
+      );
 
   Widget _nonEditableView() => SingleChildScrollView(
         padding: const EdgeInsets.all(16),
@@ -990,7 +1104,7 @@ class _EditorScreenState extends State<EditorScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final canEdit = !_loading && !_nonEditable && _error == null;
+    final canEdit = !_loading && !_nonEditable && !_loadFailed;
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
@@ -1006,94 +1120,29 @@ class _EditorScreenState extends State<EditorScreen> {
                 ltrTitle: true,
                 onBack: () => unawaited(_requestExit()),
                 actions: <Widget>[
-                  if (canEdit && !widget.readOnly)
-                    ValueListenableBuilder<bool>(
-                      valueListenable: _dirtyN,
-                      builder: (_, dirty, __) => OButton(
-                        label: _saving ? 'حفظ...' : 'حفظ',
-                        icon: Icons.save_outlined,
-                        height: 36,
-                        fontSize: 13,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        onPressed: (dirty && !_saving) ? _save : null,
-                      ),
-                    ),
                   if (canEdit)
-                    PopupMenuButton<String>(
-                      color: C.surface,
-                      icon: const Icon(Icons.more_vert, color: C.text),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        side: const BorderSide(color: C.borderHi),
-                      ),
-                      onSelected: (v) {
-                        switch (v) {
-                          case 'copy':
-                            _copy(_ctrl.text, 'تم نسخ محتوى الملف');
-                            break;
-                          case 'path':
-                            _copy(widget.entry.path, 'تم نسخ المسار');
-                            break;
-                          case 'rename':
-                            unawaited(_renameFile());
-                            break;
-                          case 'delete':
-                            unawaited(_deleteFile());
-                            break;
-                        }
-                      },
-                      itemBuilder: (_) => <PopupMenuEntry<String>>[
-                        const PopupMenuItem<String>(
-                            value: 'copy', child: Text('نسخ كل المحتوى')),
-                        const PopupMenuItem<String>(
-                            value: 'path', child: Text('نسخ مسار الملف')),
-                        if (!widget.readOnly) ...<PopupMenuEntry<String>>[
-                          const PopupMenuItem<String>(
-                              value: 'rename', child: Text('تعديل الاسم')),
-                          const PopupMenuItem<String>(
-                              value: 'delete', child: Text('حذف الملف')),
+                    _iconBtn(Icons.search_rounded, 'بحث', true, _toggleSearch,
+                        color: _searching ? C.accent : C.text),
+                  if (canEdit && !widget.readOnly)
+                    ValueListenableBuilder<UndoHistoryValue>(
+                      valueListenable: _undo,
+                      builder: (_, v, __) => Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          _iconBtn(Icons.redo, 'إعادة', v.canRedo && !_saving,
+                              _undo.redo),
+                          _iconBtn(Icons.undo, 'تراجع', v.canUndo && !_saving,
+                              _undo.undo),
                         ],
-                      ],
+                      ),
                     ),
                 ],
               ),
               const ConnectionBanner(),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                decoration: const BoxDecoration(
-                  color: C.surface,
-                  border: Border(bottom: BorderSide(color: C.border)),
-                ),
-                child: Row(children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      widget.entry.path,
-                      textDirection: TextDirection.ltr,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12, color: C.muted),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  if (widget.readOnly)
-                    const Text('قراءة فقط',
-                        style: TextStyle(fontSize: 11.5, color: C.warn))
-                  else if (canEdit)
-                    ValueListenableBuilder<bool>(
-                      valueListenable: _dirtyN,
-                      builder: (_, dirty, __) => Text(
-                        dirty ? 'معدّل • $_lineCount سطر' : '$_lineCount سطر',
-                        style: TextStyle(
-                            fontSize: 11.5, color: dirty ? C.warn : C.dim),
-                      ),
-                    ),
-                ]),
-              ),
-              if (canEdit && !_preview) _toolbar(),
-              if (canEdit && _showFind && !_preview) _findBar(),
+              if (canEdit && _searching) _searchBar(),
               if (_error != null)
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
                   child: Column(children: <Widget>[
                     ErrorBanner(message: _error!),
                     const SizedBox(height: 8),
@@ -1101,7 +1150,7 @@ class _EditorScreenState extends State<EditorScreen> {
                       label: 'إعادة المحاولة',
                       icon: Icons.refresh_rounded,
                       height: 40,
-                      onPressed: _load,
+                      onPressed: _loadFailed ? _load : _save,
                     ),
                   ]),
                 ),
@@ -1113,144 +1162,24 @@ class _EditorScreenState extends State<EditorScreen> {
                       )
                     : _nonEditable
                         ? _nonEditableView()
-                        : (_error != null
-                            ? const SizedBox.shrink()
-                            : (_preview
-                                ? Column(children: <Widget>[
-                                    _toolbar(),
-                                    Expanded(
-                                      child: _MarkdownView(text: _ctrl.text),
-                                    ),
-                                  ])
-                                : _editor())),
+                        : (_loadFailed ? const SizedBox.shrink() : _editor()),
               ),
+              if (!_loading && !_nonEditable && !widget.readOnly)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+                  child: ValueListenableBuilder<bool>(
+                    valueListenable: _dirtyN,
+                    builder: (_, dirty, __) => PButton(
+                      label: _saving ? 'جارٍ الحفظ...' : 'حفظ',
+                      icon: Icons.save_outlined,
+                      onPressed: (dirty && !_saving) ? _save : null,
+                    ),
+                  ),
+                ),
             ],
           ),
         ),
       ),
-    );
-  }
-}
-
-// ───────── معاينة Markdown مبسّطة ─────────
-class _MarkdownView extends StatelessWidget {
-  const _MarkdownView({required this.text});
-  final String text;
-
-  static final RegExp _arabic = RegExp(r'[\u0600-\u06FF]');
-
-  TextDirection _dir(String s) =>
-      _arabic.hasMatch(s) ? TextDirection.rtl : TextDirection.ltr;
-
-  @override
-  Widget build(BuildContext context) {
-    final widgets = <Widget>[];
-    var inCode = false;
-    final code = StringBuffer();
-    for (final raw in text.split('\n')) {
-      final line = raw.trimRight();
-      if (line.trimLeft().startsWith('```')) {
-        if (inCode) {
-          widgets.add(Container(
-            width: double.infinity,
-            margin: const EdgeInsets.symmetric(vertical: 6),
-            padding: const EdgeInsets.all(10),
-            decoration: boxDeco(C.console),
-            child: SelectableText(
-              code.toString().trimRight(),
-              textDirection: TextDirection.ltr,
-              style: mono.copyWith(fontSize: 12.5),
-            ),
-          ));
-          code.clear();
-        }
-        inCode = !inCode;
-        continue;
-      }
-      if (inCode) {
-        code.writeln(raw);
-        continue;
-      }
-      if (line.isEmpty) {
-        widgets.add(const SizedBox(height: 8));
-        continue;
-      }
-      final h = RegExp(r'^(#{1,6})\s+(.*)$').firstMatch(line);
-      if (h != null) {
-        final level = h.group(1)!.length;
-        final size = <double>[24, 21, 18, 16, 15, 14][level - 1];
-        final content = h.group(2)!;
-        widgets.add(Padding(
-          padding: const EdgeInsets.only(top: 10, bottom: 4),
-          child: SelectableText(
-            content,
-            textDirection: _dir(content),
-            style: TextStyle(
-              fontSize: size,
-              fontWeight: FontWeight.w800,
-              color: level <= 2 ? C.accentEdge : C.text,
-            ),
-          ),
-        ));
-        continue;
-      }
-      final b = RegExp(r'^\s*[-*+]\s+(.*)$').firstMatch(line);
-      if (b != null) {
-        final content = b.group(1)!;
-        widgets.add(Padding(
-          padding: const EdgeInsets.symmetric(vertical: 2),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            textDirection: _dir(content),
-            children: <Widget>[
-              const Padding(
-                padding: EdgeInsets.only(top: 7, left: 8, right: 8),
-                child: Icon(Icons.circle, size: 6, color: C.accent),
-              ),
-              Expanded(
-                child: SelectableText(
-                  content,
-                  textDirection: _dir(content),
-                  style: const TextStyle(fontSize: 14.5, height: 1.5),
-                ),
-              ),
-            ],
-          ),
-        ));
-        continue;
-      }
-      if (line.startsWith('>')) {
-        final content = line.replaceFirst(RegExp(r'^>\s?'), '');
-        widgets.add(Container(
-          margin: const EdgeInsets.symmetric(vertical: 4),
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: C.surface,
-            borderRadius: BorderRadius.circular(8),
-            border: const Border(
-              right: BorderSide(color: C.accent, width: 3),
-            ),
-          ),
-          child: SelectableText(
-            content,
-            textDirection: _dir(content),
-            style: const TextStyle(fontSize: 14, color: C.muted, height: 1.5),
-          ),
-        ));
-        continue;
-      }
-      widgets.add(Padding(
-        padding: const EdgeInsets.symmetric(vertical: 2),
-        child: SelectableText(
-          line,
-          textDirection: _dir(line),
-          style: const TextStyle(fontSize: 14.5, height: 1.6),
-        ),
-      ));
-    }
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: widgets,
     );
   }
 }

@@ -148,7 +148,7 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      Image.memory(appLogoBytes,
+                      Image.memory(bynLogoBytes,
                           width: 90, height: 90, fit: BoxFit.contain),
                       const SizedBox(height: 18),
                       const Text(
@@ -482,7 +482,7 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
                                 children: <Widget>[
                                   Center(
                                     child: Image.memory(
-                                      appLogoBytes,
+                                      bynLogoBytes,
                                       width: 104,
                                       height: 104,
                                       fit: BoxFit.contain,
@@ -492,7 +492,7 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
                                   ),
                                   const SizedBox(height: 14),
                                   const Text(
-                                    kStudioName,
+                                    kAppTitle,
                                     textAlign: TextAlign.center,
                                     style: TextStyle(
                                       fontSize: 21,

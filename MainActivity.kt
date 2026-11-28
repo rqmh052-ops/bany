@@ -1,14 +1,19 @@
 package com.bynbuild.app
 
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -195,6 +200,78 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                 }
+                "extractApkPrivate" -> {
+                    val zipPath = call.argument<String>("zipPath").orEmpty()
+                    val baseName = call.argument<String>("baseName").orEmpty()
+                    if (zipPath.isEmpty()) {
+                        result.error("invalid_args", "مسار ملف الأرشيف فارغ", null)
+                        return
+                    }
+                    ioExecutor.execute {
+                        try {
+                            val data = ApkExtractor.extractPrivate(applicationContext, File(zipPath), baseName)
+                            mainHandler.post { result.success(data) }
+                        } catch (t: Throwable) {
+                            mainHandler.post {
+                                result.error("apk_error", t.message ?: "تعذر استخراج ملف APK", null)
+                            }
+                        }
+                    }
+                }
+                "saveApkToDownloads" -> {
+                    val path = call.argument<String>("path").orEmpty()
+                    val name = call.argument<String>("name").orEmpty()
+                    ioExecutor.execute {
+                        try {
+                            val data = ApkExtractor.saveToDownloads(applicationContext, File(path), name)
+                            mainHandler.post { result.success(data) }
+                        } catch (t: Throwable) {
+                            mainHandler.post {
+                                result.error("apk_error", t.message ?: "تعذر حفظ الملف في التنزيلات", null)
+                            }
+                        }
+                    }
+                }
+                "canInstallApks" -> {
+                    val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        packageManager.canRequestPackageInstalls()
+                    } else {
+                        true
+                    }
+                    result.success(ok)
+                }
+                "installApk" -> {
+                    val path = call.argument<String>("path").orEmpty()
+                    val file = File(path)
+                    if (!file.isFile) {
+                        result.error("invalid_args", "ملف APK غير موجود", null)
+                        return
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                        // أول مرة: نفتح صفحة السماح بالتثبيت من هذا التطبيق، ويُكمل التثبيت عند العودة
+                        try {
+                            val i = Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName")
+                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(i)
+                        } catch (_: Throwable) {
+                        }
+                        result.success("needs_permission")
+                        return
+                    }
+                    registerInstallReceiver()
+                    ioExecutor.execute {
+                        try {
+                            startInstallSession(file)
+                            mainHandler.post { result.success("started") }
+                        } catch (t: Throwable) {
+                            mainHandler.post {
+                                result.error("install_error", t.message ?: "تعذر بدء التثبيت", null)
+                            }
+                        }
+                    }
+                }
                 "shareApk" -> {
                     val uriStr = call.argument<String>("uri").orEmpty()
                     val ok = ApkExtractor.share(this, uriStr)
@@ -207,8 +284,91 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private var installReceiver: BroadcastReceiver? = null
+
+    private fun notifyInstall(status: String, message: String) {
+        mainHandler.post {
+            nativeChannel?.invokeMethod(
+                "installStatus",
+                mapOf("status" to status, "message" to message),
+            )
+        }
+    }
+
+    private fun registerInstallReceiver() {
+        if (installReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+                val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""
+                when (status) {
+                    PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                        val confirm: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+                            intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                        }
+                        if (confirm != null) {
+                            confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            try {
+                                startActivity(confirm)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        notifyInstall("pending", "")
+                    }
+                    PackageInstaller.STATUS_SUCCESS -> notifyInstall("success", "")
+                    PackageInstaller.STATUS_FAILURE_ABORTED -> notifyInstall("cancelled", msg)
+                    else -> notifyInstall("failure", msg)
+                }
+            }
+        }
+        val filter = IntentFilter(ACTION_INSTALL_RESULT)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(receiver, filter)
+        }
+        installReceiver = receiver
+    }
+
+    /** يكتب ملف APK داخل جلسة PackageInstaller ثم يلتزم بها؛ النتيجة تصل عبر الـ receiver. */
+    private fun startInstallSession(file: File) {
+        val installer = packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        params.setSize(file.length())
+        val sessionId = installer.createSession(params)
+        installer.openSession(sessionId).use { session ->
+            FileInputStream(file).use { input ->
+                session.openWrite("app.apk", 0, file.length()).use { out ->
+                    input.copyTo(out, 64 * 1024)
+                    session.fsync(out)
+                }
+            }
+            val intent = Intent(ACTION_INSTALL_RESULT).setPackage(packageName)
+            var flags = PendingIntent.FLAG_UPDATE_CURRENT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) flags = flags or PendingIntent.FLAG_MUTABLE
+            val pending = PendingIntent.getBroadcast(this, sessionId, intent, flags)
+            session.commit(pending.intentSender)
+        }
+    }
+
+    override fun onDestroy() {
+        installReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Throwable) {
+            }
+        }
+        installReceiver = null
+        super.onDestroy()
+    }
+
     companion object {
         private const val PREFS_NAME = "bynbuild_prefs"
+        private const val ACTION_INSTALL_RESULT = "com.bynbuild.app.INSTALL_RESULT"
     }
 }
 
@@ -396,6 +556,100 @@ private object ApkExtractor {
         val cleaned = raw.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('_')
         val base = if (cleaned.isEmpty()) "bynBuild-app" else cleaned
         return if (base.lowercase().endsWith(".apk")) base else "$base.apk"
+    }
+
+    /** يفك ملف APK من أرشيف الـ artifact إلى مجلد خاص بالتطبيق ويحذف الـ ZIP بعدها. */
+    fun extractPrivate(context: Context, zipFile: File, preferredName: String): Map<String, Any?> {
+        if (!zipFile.isFile) throw IllegalArgumentException("ملف الأرشيف غير موجود")
+        val dir = File(context.filesDir, "apk")
+        dir.deleteRecursively()
+        if (!dir.mkdirs()) throw IllegalStateException("تعذر إنشاء مجلد التطبيقات")
+        val buffer = ByteArray(64 * 1024)
+        var entryName = ""
+        var outFile: File? = null
+        try {
+            ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    try {
+                        if (!entry.isDirectory && entry.name.lowercase().endsWith(".apk")) {
+                            entryName = entry.name.substringAfterLast('/').substringAfterLast('\\')
+                            val name = safeFileName(if (preferredName.isNotBlank()) preferredName else entryName)
+                            val target = File(dir, name)
+                            FileOutputStream(target).use { fos ->
+                                while (true) {
+                                    val n = zis.read(buffer)
+                                    if (n <= 0) break
+                                    fos.write(buffer, 0, n)
+                                }
+                            }
+                            outFile = target
+                            break
+                        }
+                    } finally {
+                        zis.closeEntry()
+                    }
+                }
+            }
+        } finally {
+            zipFile.delete()
+        }
+        val apk = outFile
+        if (apk == null || !apk.isFile || apk.length() == 0L) {
+            throw IllegalStateException("لم يتم العثور على ملف APK داخل حزمة البناء")
+        }
+        return mapOf(
+            "path" to apk.absolutePath,
+            "fileName" to apk.name,
+            "size" to apk.length(),
+        )
+    }
+
+    fun saveToDownloads(context: Context, apk: File, preferredName: String): Map<String, Any?> {
+        if (!apk.isFile) throw IllegalArgumentException("ملف APK غير موجود")
+        val finalName = safeFileName(if (preferredName.isNotBlank()) preferredName else apk.name)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, finalName)
+                put(MediaStore.Downloads.MIME_TYPE, APK_MIME)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("تعذر حفظ الملف في مجلد التنزيلات")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(apk).use { inp -> inp.copyTo(out, 64 * 1024) }
+                } ?: throw IllegalStateException("تعذر فتح مجلد التنزيلات للكتابة")
+                val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+            } catch (t: Throwable) {
+                resolver.delete(uri, null, null)
+                throw t
+            }
+            return mapOf(
+                "uri" to uri.toString(),
+                "fileName" to finalName,
+                "displayPath" to "Downloads/$finalName",
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val targetDir = if (publicDir != null && (publicDir.exists() || publicDir.mkdirs()) && publicDir.canWrite()) {
+                publicDir
+            } else {
+                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+            }
+            targetDir.mkdirs()
+            val outFile = File(targetDir, finalName)
+            FileInputStream(apk).use { inp -> FileOutputStream(outFile).use { out -> inp.copyTo(out, 64 * 1024) } }
+            return mapOf(
+                "uri" to Uri.fromFile(outFile).toString(),
+                "fileName" to finalName,
+                "displayPath" to outFile.absolutePath,
+            )
+        }
     }
 
     fun extractAndSave(context: Context, zipFile: File, preferredName: String): Map<String, Any?> {

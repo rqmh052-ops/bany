@@ -65,12 +65,16 @@ const String kDrawerBrand = 'bynBuild';
 const String kStudioName = 'Bayan Studios';
 
 // روابط وقنوات Bynux وبيان تبقى حرفياً كما هي دون أي تغيير
+const String kSupportEmail = 'aaro3498@gmail.com';
+const String kSupportPhone = '01096883474';
+const String kSupportWhatsAppUrl = 'https://wa.me/201096883474';
 const String youtubeUrl = 'https://youtube.com/channel/UC4Ox1C-_DWCbIeiWJ_6rV9Q';
 const String telegramUrl = 'https://t.me/Bayan_x777';
 const String appChannelUrl = 'https://t.me/Bynux_777';
 
 final Uint8List logoBytes = base64Decode(kLogoBase64);
-final Uint8List appLogoBytes = base64Decode(kAppLogoBase64);
+final Uint8List appLogoBytes = base64Decode(kAppLogoBase64); // شعار Bayan Studios
+final Uint8List bynLogoBytes = base64Decode(kBynBuildLogoBase64); // أيقونة bynBuild
 final Uint8List flagArBytes = base64Decode(kFlagArBase64);
 final Uint8List flagEnBytes = base64Decode(kFlagEnBase64);
 
@@ -1055,6 +1059,43 @@ class AppDrawer extends StatelessWidget {
                         ],
                       ),
                     ),
+                    const Padding(
+                      padding: EdgeInsets.fromLTRB(4, 20, 4, 8),
+                      child: Text(
+                        'التواصل',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: C.muted,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    _contactRow(
+                      context,
+                      leading: const Icon(Icons.email_outlined,
+                          color: C.accent, size: 21),
+                      title: 'البريد الإلكتروني',
+                      value: kSupportEmail,
+                      color: C.accent,
+                      onTap: () => _open(
+                        context,
+                        Uri(scheme: 'mailto', path: kSupportEmail),
+                        'تعذّر فتح تطبيق البريد',
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    _contactRow(
+                      context,
+                      leading: const WhatsAppIcon(size: 22),
+                      title: 'واتساب',
+                      value: kSupportPhone,
+                      color: const Color(0xFF25D366),
+                      onTap: () => _open(
+                        context,
+                        Uri.parse(kSupportWhatsAppUrl),
+                        'تعذّر فتح محادثة واتساب',
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -1062,4 +1103,140 @@ class AppDrawer extends StatelessWidget {
           ),
         ),
       );
+
+  static Future<void> _open(BuildContext context, Uri uri, String err) async {
+    try {
+      final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!ok && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+      }
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+      }
+    }
+  }
+
+  Widget _contactRow(
+    BuildContext context, {
+    required Widget leading,
+    required String title,
+    required String value,
+    required Color color,
+    required VoidCallback onTap,
+  }) =>
+      Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(13),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+            decoration: boxDeco(C.bg),
+            child: Row(children: <Widget>[
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: .12),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                alignment: Alignment.center,
+                child: leading,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(title,
+                        style: const TextStyle(color: C.muted, fontSize: 12)),
+                    const SizedBox(height: 2),
+                    Text(
+                      value,
+                      textDirection: TextDirection.ltr,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: color,
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const Icon(Icons.open_in_new_rounded, color: C.dim, size: 17),
+            ]),
+          ),
+        ),
+      );
+}
+
+// ───────── أيقونة واتساب (مرسومة برمجياً بدون صور) ─────────
+class WhatsAppIcon extends StatelessWidget {
+  const WhatsAppIcon({
+    super.key,
+    this.size = 22,
+    this.color = const Color(0xFF25D366),
+  });
+  final double size;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        width: size,
+        height: size,
+        child: CustomPaint(painter: _WhatsAppPainter(color)),
+      );
+}
+
+class _WhatsAppPainter extends CustomPainter {
+  const _WhatsAppPainter(this.color);
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = size.shortestSide;
+    final center = Offset(s * 0.52, s * 0.48);
+    final radius = s * 0.40;
+
+    final strokePaint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = s * 0.095
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    // فقاعة المحادثة الدائرية مع الذيل السفلي الأيسر
+    final bubble = Path()
+      ..addArc(
+        Rect.fromCircle(center: center, radius: radius),
+        2.62,
+        5.50,
+      )
+      ..lineTo(s * 0.14, s * 0.88)
+      ..lineTo(s * 0.25, s * 0.68);
+    canvas.drawPath(bubble, strokePaint);
+
+    // سماعة الهاتف داخل الفقاعة
+    final phonePaint = Paint()
+      ..color = color
+      ..style = PaintingStyle.fill;
+    final phone = Path()
+      ..moveTo(s * 0.39, s * 0.33)
+      ..quadraticBezierTo(s * 0.35, s * 0.33, s * 0.34, s * 0.39)
+      ..quadraticBezierTo(s * 0.33, s * 0.49, s * 0.44, s * 0.59)
+      ..quadraticBezierTo(s * 0.54, s * 0.68, s * 0.64, s * 0.66)
+      ..quadraticBezierTo(s * 0.70, s * 0.64, s * 0.70, s * 0.59)
+      ..lineTo(s * 0.62, s * 0.54)
+      ..lineTo(s * 0.57, s * 0.58)
+      ..quadraticBezierTo(s * 0.49, s * 0.54, s * 0.45, s * 0.46)
+      ..lineTo(s * 0.49, s * 0.41)
+      ..close();
+    canvas.drawPath(phone, phonePaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _WhatsAppPainter oldDelegate) =>
+      oldDelegate.color != color;
 }
